@@ -325,7 +325,12 @@ fn fresh_list() -> Option<crate::host::HostList> {
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _)) => {
+            if list.parked() {
+                list.reset();
+            }
+            Some(list)
+        }
         None => crate::host::host().and_then(|h| {
             h.maybe_emergency_reclaim("fresh_list");
             h.new_list().ok()
@@ -418,9 +423,12 @@ fn keep_idle(lists: impl Iterator<Item = crate::host::HostList>, ran: &[usize]) 
         {
             continue;
         }
-        // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
+        // With the shared allocator pool, park the closed list without pinning
+        // an allocator (`fresh_list` calls `reset` on checkout). Otherwise reset
+        // immediately as before.
+        if !host.park() {
+            host.reset();
+        }
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.lists.len() < limit && idle.bytes + bytes <= IDLE_BYTES {
@@ -565,6 +573,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let Some(host) = list.host.take() else {
             continue;
         };
+        if host.parked() {
+            continue;
+        }
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -632,6 +643,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             let Some(host) = (*list).host.take() else {
                 continue;
             };
+            if host.parked() {
+                continue;
+            }
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =

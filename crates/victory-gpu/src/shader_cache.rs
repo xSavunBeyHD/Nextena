@@ -143,6 +143,11 @@ fn build() -> [u8; BUILD_LEN] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // Pixel colour outputs held to the HDR range (`VICTORY_HDR_CLAMP=1`);
+        // only when on, so existing cached shaders keep their key.
+        if victory_shader::emit::hdr_clamp() {
+            bytes.extend_from_slice(b"VICTORY_HDR_CLAMP=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

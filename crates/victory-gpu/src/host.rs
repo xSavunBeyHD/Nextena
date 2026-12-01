@@ -1842,7 +1842,10 @@ fn trim_batch_buffers() {
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// The allocator its recording is in (plus whether this list currently
+    /// holds the slot's `recording` token): taken at creation/reset, released
+    /// when parked ([`HostList::park`]); `None` while parked.
+    allocator: Mutex<Option<(std::sync::Arc<Slot>, bool)>>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
@@ -1925,9 +1928,197 @@ unsafe impl Send for IdlePrelude {}
 static PRELUDES: Mutex<Vec<IdlePrelude>> = Mutex::new(Vec::new());
 
 /// `(max_idle, max_under_pressure)` preludes kept pooled.
-/// Open World submits ~225 lists/frame across 2–3 in-flight frames; keeping 256
-/// idle avoids per-frame `CreateCommandAllocator`/`CreateCommandList` thrashing.
-const PRELUDES_MOST: (usize, usize) = (512, 128);
+const PRELUDES_MOST: (usize, usize) = (64, 16);
+
+/// Whether host lists share their direct command allocators (on by default;
+/// `VICTORY_ALLOCATOR_POOL=0`: each list keeps its own, as before).
+/// On AMD Radeon drivers each recorded D3D12 command allocator pins ~1 MB+ of
+/// write-combined shared GPU memory and never shrinks on Reset. Sharing a small
+/// pool of allocators across lists saves ~2–3 GB of RAM and GPU shared memory.
+pub(crate) fn allocator_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_ALLOCATOR_POOL").is_none_or(|v| v != "0");
+        tracing::info!(
+            on,
+            appends = allocator_appends(),
+            "Nextena shared command allocator pool (VICTORY_ALLOCATOR_POOL)"
+        );
+        on
+    })
+}
+
+/// The most lists recorded into one shared allocator between resets
+/// (`VICTORY_ALLOCATOR_APPENDS`, default 32).
+fn allocator_appends() -> u32 {
+    static MOST: OnceLock<u32> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_ALLOCATOR_APPENDS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(32)
+            .max(1)
+    })
+}
+
+/// A direct command allocator shared across host lists (one recording at a time).
+pub(crate) struct Slot {
+    allocator: ID3D12CommandAllocator,
+    /// A list is recording into it right now (from create/reset to close).
+    recording: AtomicBool,
+    /// Lists recorded into it since its last reset.
+    appends: AtomicU32,
+    /// Host fence value the GPU must pass before resetting/dropping this slot
+    /// (0: not yet seen free since last taken).
+    free_after: AtomicU64,
+}
+
+// SAFETY: D3D12 command allocators are free-threaded; exclusive recording is
+// enforced by `recording` and reset/drop waits for `free_after` on the host fence.
+unsafe impl Send for Slot {}
+unsafe impl Sync for Slot {}
+
+/// Highest host fence value signaled so far ([`signaled`]).
+static SIGNALED: AtomicU64 = AtomicU64::new(0);
+
+/// Notes that the host queue signaled `self.fence` with `value`.
+pub(crate) fn signaled(value: u64) {
+    SIGNALED.fetch_max(value, Ordering::Release);
+}
+
+impl Slot {
+    fn made(device: &ID3D12Device) -> windows::core::Result<Self> {
+        ALLOCATOR_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        // SAFETY: plain object creation.
+        let allocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }?;
+        Ok(Slot {
+            allocator,
+            recording: AtomicBool::new(true),
+            appends: AtomicU32::new(1),
+            free_after: AtomicU64::new(0),
+        })
+    }
+
+    /// Marks the active recording closed so another list may append into this slot.
+    fn closed(&self) {
+        self.recording.store(false, Ordering::Release);
+    }
+}
+
+/// Shared direct command allocators ([`allocator_pool`]).
+static SLOTS: Mutex<Vec<std::sync::Arc<Slot>>> = Mutex::new(Vec::new());
+
+/// Allocators made; reset for reuse once free; reused via append without reset.
+pub(crate) static ALLOCATOR_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Acquires a command allocator marked as recording.
+fn take_allocator(device: &ID3D12Device) -> windows::core::Result<std::sync::Arc<Slot>> {
+    if !allocator_pool() {
+        return Slot::made(device).map(std::sync::Arc::new);
+    }
+    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let done = host().map_or(0, |h| unsafe { h.fence.GetCompletedValue() });
+    let ahead = SIGNALED.load(Ordering::Acquire) + 2;
+    let mut free = None;
+    for slot in slots.iter().filter(|s| std::sync::Arc::strong_count(s) == 1) {
+        match slot.free_after.load(Ordering::Relaxed) {
+            0 => slot.free_after.store(ahead, Ordering::Relaxed),
+            after if done >= after && free.is_none() => free = Some(slot),
+            _ => {}
+        }
+    }
+    if let Some(slot) = free {
+        // SAFETY: no list holds `slot` and the GPU has passed `free_after`.
+        if unsafe { slot.allocator.Reset() }.is_ok() {
+            slot.recording.store(true, Ordering::Relaxed);
+            slot.appends.store(1, Ordering::Relaxed);
+            slot.free_after.store(0, Ordering::Relaxed);
+            ALLOCATOR_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            return Ok(slot.clone());
+        }
+    }
+    let most = allocator_appends();
+    if let Some(slot) = slots
+        .iter()
+        .find(|s| !s.recording.load(Ordering::Acquire) && s.appends.load(Ordering::Relaxed) < most)
+    {
+        slot.recording.store(true, Ordering::Relaxed);
+        slot.appends.fetch_add(1, Ordering::Relaxed);
+        slot.free_after.store(0, Ordering::Relaxed);
+        ALLOCATOR_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        return Ok(slot.clone());
+    }
+    let slot = std::sync::Arc::new(Slot::made(device)?);
+    slots.push(slot.clone());
+    Ok(slot)
+}
+
+/// Drops idle shared allocators whose GPU work has completed to reclaim shared
+/// memory under emergency pressure, keeping at most `keep` free slots.
+fn trim_allocator_pool(keep: usize) {
+    if !allocator_pool() {
+        return;
+    }
+    let done = host().map_or(0, |h| unsafe { h.fence.GetCompletedValue() });
+    let mut gone = Vec::new();
+    {
+        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept_free = 0usize;
+        slots.retain(|slot| {
+            let unheld = std::sync::Arc::strong_count(slot) == 1;
+            let after = slot.free_after.load(Ordering::Relaxed);
+            if unheld && after != 0 && done >= after {
+                if kept_free < keep {
+                    kept_free += 1;
+                    true
+                } else {
+                    gone.push(slot.clone());
+                    false
+                }
+            } else {
+                true
+            }
+        });
+    }
+    drop(gone);
+}
+
+/// Starts a recording in `held`'s allocator: without the pool resets the list's
+/// own allocator; with it releases the old slot and borrows a shared one.
+fn begin_recording(
+    device: &ID3D12Device,
+    held: &Mutex<Option<(std::sync::Arc<Slot>, bool)>>,
+) -> windows::core::Result<std::sync::Arc<Slot>> {
+    let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+    if !allocator_pool()
+        && let Some((slot, owns_rec)) = held.as_mut()
+    {
+        // SAFETY: the list's last submission ran; only this list uses `slot`.
+        unsafe { slot.allocator.Reset() }?;
+        slot.recording.store(true, Ordering::Relaxed);
+        *owns_rec = true;
+        return Ok(slot.clone());
+    }
+    if let Some((prev, owns_rec)) = held.take()
+        && owns_rec
+    {
+        prev.closed();
+    }
+    let slot = take_allocator(device)?;
+    *held = Some((slot.clone(), true));
+    Ok(slot)
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.allocator.lock()
+            && let Some((slot, owns_rec)) = guard.take()
+            && owns_rec
+        {
+            slot.closed();
+        }
+    }
+}
 
 fn take_prelude() -> Option<Prelude> {
     let idle = PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -5109,6 +5300,7 @@ impl Host {
         let drained = crate::list::drain_idle();
         crate::list::thin::trim_backs(0);
         trim_preludes_to(0);
+        trim_allocator_pool(4);
         trim_spare_chunks_to(0);
         trim_batch_buffers();
         trim_upload_pool(0);
@@ -5195,19 +5387,23 @@ impl Host {
     fn make_list(&self) -> windows::core::Result<HostList> {
         let _p2_al = crate::phase2_prof::span(crate::phase2_prof::t::D3D_ALLOC_LIST);
         self.maybe_emergency_reclaim("pre-make_list pressure");
-        let create_pair = || -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
-            // SAFETY: plain object creation.
-            unsafe {
-                let allocator: ID3D12CommandAllocator = self
-                    .device
-                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+        let create_pair = || -> windows::core::Result<(std::sync::Arc<Slot>, ID3D12GraphicsCommandList)> {
+            let slot = take_allocator(&self.device)?;
+            // SAFETY: plain object creation; if it fails release the recording token.
+            let list: windows::core::Result<ID3D12GraphicsCommandList> = unsafe {
+                self.device.CreateCommandList(
                     0,
                     D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    &allocator,
+                    &slot.allocator,
                     None,
-                )?;
-                Ok((allocator, list))
+                )
+            };
+            match list {
+                Ok(list) => Ok((slot, list)),
+                Err(e) => {
+                    slot.closed();
+                    Err(e)
+                }
             }
         };
         let (allocator, list) = match create_pair() {
@@ -5244,7 +5440,7 @@ impl Host {
             );
         }
         Ok(HostList {
-            allocator,
+            allocator: Mutex::new(Some((allocator, true))),
             list: rec::Rec::new(list),
             deferred: Mutex::default(),
             scratch: Mutex::default(),
@@ -6323,6 +6519,7 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
+                    signaled(*submitted);
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -7202,6 +7399,7 @@ impl Host {
                     self.queue.Signal(&self.fence, *submitted)
                 }
             };
+            signaled(*submitted);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -7265,6 +7463,7 @@ impl Host {
                     .queue
                     .Signal(&self.fence, *submitted)
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                signaled(*submitted);
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
                 match waited {
@@ -7785,49 +7984,90 @@ impl HostList {
         }
         // SAFETY: our list.
         match unsafe { self.list.Close() } {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some((slot, owns_rec)) = self.allocator.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                    && *owns_rec
+                {
+                    *owns_rec = false;
+                    slot.closed();
+                }
+            }
             Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
                 crate::residency::allocation_error(&e);
                 if let Some(h) = host() {
                     h.emergency_reclaim(true, "HostList::close E_OUTOFMEMORY");
                 }
                 // SAFETY: retry closing after reclaiming commit / shared GPU memory.
-                if let Err(e2) = unsafe { self.list.Close() } {
-                    self.oom_retired.store(true, Ordering::Relaxed);
-                    if e2.code() == windows::Win32::Foundation::E_OUTOFMEMORY
-                        || e2.code() == windows::Win32::Foundation::E_FAIL
-                    {
-                        // D3D12 latches OOM recorded mid-list until Reset (and AMD
-                        // drivers often return E_FAIL 0x80004005 on the second Close);
-                        // recover safely into an empty closed list instead of aborting
-                        // or submitting an unclosed command list (`0x887A0020`).
-                        drop(self.take_held());
-                        // SAFETY: this list failed to close and will not be submitted
-                        // with its failed commands; resetting allocator + list puts
-                        // it back into a valid closed state for clean retirement.
-                        let recovered = unsafe {
-                            self.allocator
-                                .Reset()
-                                .and_then(|()| self.list.Reset(&self.allocator, None))
-                                .and_then(|()| self.list.Close())
-                        };
-                        match recovered {
-                            Ok(()) => {
+                match unsafe { self.list.Close() } {
+                    Ok(()) => {
+                        if let Some((slot, owns_rec)) = self.allocator.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                            && *owns_rec
+                        {
+                            *owns_rec = false;
+                            slot.closed();
+                        }
+                    }
+                    Err(e2) => {
+                        self.oom_retired.store(true, Ordering::Relaxed);
+                        if e2.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+                            || e2.code() == windows::Win32::Foundation::E_FAIL
+                        {
+                            // D3D12 latches OOM recorded mid-list until Reset (and AMD
+                            // drivers often return E_FAIL 0x80004005 on the second Close);
+                            // recover safely instead of aborting or submitting an unclosed
+                            // command list (`0x887A0020`).
+                            drop(self.take_held());
+                            if allocator_pool() {
+                                // With shared allocators we must not Reset a Slot that
+                                // other lists may hold; park this failed list so it is
+                                // never executed and release its recording token cleanly.
+                                if let Some((slot, owns_rec)) =
+                                    self.allocator.lock().unwrap_or_else(|e| e.into_inner()).take()
+                                    && owns_rec
+                                {
+                                    slot.closed();
+                                }
                                 tracing::warn!(
                                     error = %e2,
-                                    "Nextena: HostList::close recovered from OOM after emergency_reclaim by resetting and retiring allocator"
+                                    "Nextena: HostList::close recovered from OOM by parking and retiring failed list"
                                 );
+                            } else {
+                                let mut alloc_guard = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+                                let recovered = if let Some((slot, owns_rec)) = alloc_guard.as_mut() {
+                                    // SAFETY: non-pooled allocator owned exclusively by this list.
+                                    let res = unsafe {
+                                        slot.allocator
+                                            .Reset()
+                                            .and_then(|()| self.list.Reset(&slot.allocator, None))
+                                            .and_then(|()| self.list.Close())
+                                    };
+                                    if *owns_rec {
+                                        *owns_rec = false;
+                                        slot.closed();
+                                    }
+                                    res
+                                } else {
+                                    Ok(())
+                                };
+                                match recovered {
+                                    Ok(()) => {
+                                        tracing::warn!(
+                                            error = %e2,
+                                            "Nextena: HostList::close recovered from OOM after emergency_reclaim by resetting and retiring allocator"
+                                        );
+                                    }
+                                    Err(e3) => {
+                                        fail(format_args!(
+                                            "a host command list did not close after E_OUTOFMEMORY reclaim and recovery ({e2}; reset {e3})"
+                                        ));
+                                    }
+                                }
                             }
-                            Err(e3) => {
-                                fail(format_args!(
-                                    "a host command list did not close after E_OUTOFMEMORY reclaim and recovery ({e2}; reset {e3})"
-                                ));
-                            }
+                        } else {
+                            fail(format_args!(
+                                "a host command list did not close after OOM reclaim ({e2}): a command recorded into it was invalid"
+                            ));
                         }
-                    } else {
-                        fail(format_args!(
-                            "a host command list did not close after OOM reclaim ({e2}): a command recorded into it was invalid"
-                        ));
                     }
                 }
             }
@@ -7876,10 +8116,49 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.resets.fetch_add(1, Ordering::Relaxed);
-        self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
+        self.forget();
+        // SAFETY: the list is not executing; its previous allocator work ran.
+        let reset = (|| unsafe {
+            let device = &host().ok_or_else(windows::core::Error::empty)?.device;
+            let slot = begin_recording(device, &self.allocator)?;
+            self.list.Reset(&slot.allocator, None)
+        })();
+        if let Err(e) = reset {
+            fail(format_args!("a host command list did not reset ({e})"));
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// Parks a closed, landed host list for the idle pool by clearing its state
+    /// and releasing its shared command allocator back to [`SLOTS`]. Returns
+    /// `true` if parked (`allocator_pool()` on), `false` otherwise.
+    pub(crate) fn park(&self) -> bool {
+        if !allocator_pool() {
+            return false;
+        }
+        self.forget();
+        if let Some((slot, owns_rec)) = self.allocator.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && owns_rec
+        {
+            slot.closed();
+        }
+        true
+    }
+
+    /// Whether this list currently has no command allocator attached (parked or
+    /// retired after OOM) and must not be executed before [`HostList::reset`].
+    pub(crate) fn parked(&self) -> bool {
+        self.allocator.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+
+    /// Clears everything recorded in this list without touching its D3D12 list
+    /// or command allocator.
+    fn forget(&self) {
+        self.changed_something();
         self._alive.used();
         // Every submission of the list has run, its prelude's too.
         if let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -7913,17 +8192,6 @@ impl HostList {
                 give_batch_buffers(buffers);
             }
         }
-        // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
-        };
-        if let Err(e) = reset {
-            fail(format_args!("a host command list did not reset ({e})"));
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
 
     /// Extracts resources held by this list's commands so they can be retired
