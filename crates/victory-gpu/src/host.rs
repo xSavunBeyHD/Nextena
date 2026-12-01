@@ -7795,10 +7795,13 @@ impl HostList {
                 // SAFETY: retry closing after reclaiming commit / shared GPU memory.
                 if let Err(e2) = unsafe { self.list.Close() } {
                     self.oom_retired.store(true, Ordering::Relaxed);
-                    if e2.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
-                        // D3D12 latches OOM recorded mid-list until Reset; recover
-                        // safely into an empty closed list instead of aborting or
-                        // submitting an unclosed command list (`0x887A0020`).
+                    if e2.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+                        || e2.code() == windows::Win32::Foundation::E_FAIL
+                    {
+                        // D3D12 latches OOM recorded mid-list until Reset (and AMD
+                        // drivers often return E_FAIL 0x80004005 on the second Close);
+                        // recover safely into an empty closed list instead of aborting
+                        // or submitting an unclosed command list (`0x887A0020`).
                         drop(self.take_held());
                         // SAFETY: this list failed to close and will not be submitted
                         // with its failed commands; resetting allocator + list puts
@@ -7811,9 +7814,9 @@ impl HostList {
                         };
                         match recovered {
                             Ok(()) => {
-                                tracing::error!(
+                                tracing::warn!(
                                     error = %e2,
-                                    "HostList::close recovered from E_OUTOFMEMORY after emergency_reclaim by resetting and retiring allocator"
+                                    "Nextena: HostList::close recovered from OOM after emergency_reclaim by resetting and retiring allocator"
                                 );
                             }
                             Err(e3) => {
@@ -10706,23 +10709,35 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    not_resident_buffer(),
-                    &desc,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident_buffer(&self.device, b)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+        let mut try_make = || -> windows::core::Result<()> {
+            buffer = None;
+            data = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of an upload buffer.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &heap,
+                        not_resident_buffer(),
+                        &desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        &mut buffer,
+                    )
+                    .and_then(|()| {
+                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                        resident_buffer(&self.device, b)?;
+                        b.Map(0, None, Some(&mut data))
+                    })
+            }
         };
+        let mut made = try_make();
+        if let Err(ref e) = made
+            && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+        {
+            crate::residency::allocation_error(e);
+            self.reclaim_for_oom();
+            made = try_make();
+        }
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer

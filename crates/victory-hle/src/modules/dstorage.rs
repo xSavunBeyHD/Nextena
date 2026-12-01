@@ -146,11 +146,17 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         return from_win32(&error);
     }
     let kept = name.clone();
-    tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
+    let ssd_overlay = super::files::is_on_ssd_overlay(path);
+    let tier = classify_media_tier(&name, ssd_overlay);
+    let io = if ssd_overlay { Io::Handles } else { Io::chosen() };
+    tracing::info!(path = name, iid = iid_text(iid), ssd_overlay, ?tier, ?io, "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let files = Files::new(file, io);
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { files, tier },
+    );
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -278,8 +284,84 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+/// Nextena media scheduling tier: NVMe SSD reads always fly unbounded;
+/// HDD world/map/BVH/texture/anim archives always preempt HDD audio/movies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MediaTier {
+    SsdFast = 0,
+    HddWorld = 1,
+    HddLow = 2,
+}
+
+impl MediaTier {
+    fn is_hdd(self) -> bool {
+        self != MediaTier::SsdFast
+    }
+}
+
+fn classify_media_tier(path: &str, ssd_overlay: bool) -> MediaTier {
+    if ssd_overlay {
+        return MediaTier::SsdFast;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with("audio.rpf")
+        || lower.ends_with("movies.rpf")
+        || lower.ends_with("navmeshes.rpf")
+        || lower.contains("\\audio\\")
+        || lower.contains("/audio/")
+        || lower.contains("\\movies\\")
+        || lower.contains("/movies/")
+    {
+        MediaTier::HddLow
+    } else {
+        MediaTier::HddWorld
+    }
+}
+
 struct File {
     files: Files,
+    tier: MediaTier,
+}
+
+/// Maximum concurrent in-flight reads to non-overlay (HDD) files when
+/// `VICTORY_SSD_OVERLAY` is active (`VICTORY_DSTORAGE_HDD_CONCURRENCY`,
+/// default `4` with overlay so SATA NCQ reorders 4 HDD seeks while leaving
+/// all other workers free for NVMe SSD map reads; `0` or unset without
+/// overlay: unlimited).
+fn hdd_concurrency() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if let Ok(v) = std::env::var("VICTORY_DSTORAGE_HDD_CONCURRENCY")
+            && let Ok(n) = v.trim().parse::<usize>()
+        {
+            return if n == 0 { usize::MAX } else { n };
+        }
+        if std::env::var_os("VICTORY_SSD_OVERLAY").is_some_and(|v| !v.is_empty()) {
+            4
+        } else {
+            usize::MAX
+        }
+    })
+}
+
+/// Nextena smart HDD scheduling (`VICTORY_DSTORAGE_SMART_HDD`, default on):
+/// prioritizes world/map archives over audio/movies and uses a C-SCAN
+/// forward-offset elevator window to minimize 5,400 RPM mechanical seeks.
+fn smart_hdd_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_DSTORAGE_SMART_HDD").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "Nextena dstorage smart map priority + HDD elevator (VICTORY_DSTORAGE_SMART_HDD)");
+        on
+    })
+}
+
+fn request_media_tier(request: &Request) -> MediaTier {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return MediaTier::SsdFast;
+    }
+    // SAFETY: a file object we created; the title keeps it open while requests run.
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.tier
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -551,7 +633,11 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
-    /// A start waited for staging space since the last finish.
+    /// Running requests reading from non-overlay (HDD) files.
+    hdd_running: usize,
+    /// Last HDD head position `(file_ptr, end_offset)` for C-SCAN elevator ordering.
+    last_hdd_pos: Option<(usize, u64)>,
+    /// A start waited for staging space or the HDD concurrency cap since the last finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
@@ -597,6 +683,7 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    hdd: bool,
 }
 
 // SAFETY: as for `Lane`.
@@ -616,6 +703,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    hdd_running: 0,
+                    last_hdd_pos: None,
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -797,7 +886,7 @@ fn work(scheduler: &'static Scheduler) {
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
-        if std::mem::take(&mut lanes.starved) {
+        if std::mem::take(&mut lanes.starved) || job.hdd {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
@@ -838,43 +927,127 @@ impl Lanes {
         }
     }
 
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// Starts the next eligible read of the class with the least virtual time,
+    /// from its lane that has started the fewest bytes, respecting the staging
+    /// buffer limit, HDD concurrency cap, Nextena map-over-audio priority, and
+    /// C-SCAN forward-offset HDD elevator ordering.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
+        self.start_scheduled(hdd_concurrency(), smart_hdd_enabled())
+    }
+
+    fn start_scheduled(&mut self, max_hdd: usize, smart_hdd: bool) -> Option<Job> {
+        const ELEVATOR_WINDOW: usize = 32;
+        let mut order: Vec<(u64, u64, u64, u64, usize)> = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let first_seq = l.reads.front()?.0;
+                Some((self.clock[l.class], l.clock, first_seq, id, l.class))
+            })
+            .collect();
+        if order.is_empty() {
             return None;
         }
-        lane.reads.pop_front();
-        lane.running.insert(seq);
-        self.staged += staging;
-        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
-        self.now = self.clock[class];
-        self.clock[class] += size * COST[class];
-        self.lane_now[class] = lane.clock;
-        lane.clock += size;
-        Some(Job {
-            lane: id,
-            seq,
-            request,
-            note,
-            staging,
-        })
+        order.sort_unstable();
+        let mut staging_blocked = false;
+        let hdd_full = self.hdd_running >= max_hdd;
+        let last_hdd = self.last_hdd_pos;
+        for (_, _, _, id, class) in order {
+            let Some(lane) = self.lanes.get_mut(&id) else {
+                continue;
+            };
+            let batch_limit = lane.statuses.front().map_or(u64::MAX, |&(seq, _)| seq);
+            let batch_reads = lane.reads.iter().take_while(|&&(seq, _)| seq < batch_limit).count();
+            let pos = if !smart_hdd {
+                lane.reads
+                    .iter()
+                    .position(|(_, read)| !(read.tier.is_hdd() && hdd_full))
+            } else {
+                // First check for any fast NVMe SSD / memory read in the oldest pending
+                // batch, falling back to any SSD read in the lane so NVMe never idles.
+                if let Some(ssd_pos) = lane.reads.iter().take(batch_reads).position(|(_, read)| !read.tier.is_hdd())
+                    .or_else(|| lane.reads.iter().position(|(_, read)| !read.tier.is_hdd()))
+                {
+                    Some(ssd_pos)
+                } else if hdd_full {
+                    None
+                } else {
+                    // Never reorder HDD reads across the oldest pending status barrier,
+                    // so a later batch's HddWorld reads can never starve an older batch's
+                    // HddLow (audio) read and wedge batch completion!
+                    let window = if batch_reads > 0 {
+                        batch_reads.min(ELEVATOR_WINDOW)
+                    } else {
+                        ELEVATOR_WINDOW
+                    };
+                    lane.reads
+                        .iter()
+                        .enumerate()
+                        .take(window)
+                        .min_by_key(|&(idx, (_, read))| {
+                            let file_key = read.request.source as usize;
+                            let off = read.request.offset;
+                            let (same_file, wrap, dist) = match last_hdd {
+                                Some((last_file, last_off)) => {
+                                    let same = u8::from(file_key != last_file);
+                                    if same == 0 && off >= last_off {
+                                        (0u8, 0u8, off - last_off)
+                                    } else {
+                                        (same, 1u8, off)
+                                    }
+                                }
+                                None => (0u8, 0u8, off),
+                            };
+                            (read.tier, same_file, wrap, dist, idx)
+                        })
+                        .map(|(idx, _)| idx)
+                }
+            };
+            let Some(pos) = pos else {
+                continue;
+            };
+            let staging = staging_bytes(&lane.reads[pos].1.request);
+            if self.staged > 0 && self.staged + staging > self.staging {
+                staging_blocked = true;
+                continue;
+            }
+            let (seq, Read { request, note, tier }) = lane.reads.remove(pos)?;
+            let hdd = tier.is_hdd();
+            lane.running.insert(seq);
+            self.staged += staging;
+            if hdd {
+                self.hdd_running += 1;
+                self.last_hdd_pos = Some((
+                    request.source as usize,
+                    request.offset.saturating_add(u64::from(request.source_size)),
+                ));
+            }
+            let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+            self.now = self.clock[class];
+            self.clock[class] += size * COST[class];
+            self.lane_now[class] = lane.clock;
+            lane.clock += size;
+            return Some(Job {
+                lane: id,
+                seq,
+                request,
+                note,
+                staging,
+                hdd,
+            });
+        }
+        self.starved = true;
+        if staging_blocked {
+            self.refused += 1;
+        }
+        None
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        if job.hdd {
+            self.hdd_running = self.hdd_running.saturating_sub(1);
+        }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -1048,6 +1221,7 @@ enum Command {
 struct Read {
     request: Request,
     note: Note,
+    tier: MediaTier,
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1274,7 +1448,8 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    let tier = request_media_tier(&request);
+    queue(this, Command::Read(Read { request, note, tier }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -2216,6 +2391,8 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
+            hdd_running: 0,
+            last_hdd_pos: None,
             starved: false,
             clock: [0; 3],
             now: 0,
@@ -2232,7 +2409,7 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read { request: r, note, tier: MediaTier::SsdFast }));
     }
 
     #[test]
@@ -2556,5 +2733,123 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn ssd_requests_bypass_saturated_hdd_cap_preserving_order() {
+        let dummy = |source: usize, offset: u64, size: u32| Request {
+            options: MEMORY_SOURCE,
+            destination: std::ptr::null_mut(),
+            page_offset: 0,
+            destination_size: size,
+            source: source as *const c_void,
+            offset,
+            source_size: size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let mut lanes = lanes(STAGING);
+        let mut lane = Lane::new(0, 16);
+        lane.reads.push_back((0, Read { request: dummy(1, 0, 4096), note: Note::default(), tier: MediaTier::HddWorld }));
+        lane.reads.push_back((1, Read { request: dummy(1, 4096, 4096), note: Note::default(), tier: MediaTier::HddWorld }));
+        lane.reads.push_back((2, Read { request: dummy(1, 8192, 4096), note: Note::default(), tier: MediaTier::HddWorld }));
+        lane.reads.push_back((3, Read { request: dummy(2, 0, 4096), note: Note::default(), tier: MediaTier::SsdFast }));
+        lanes.lanes.insert(0, lane);
+
+        // Smart scheduler starts NVMe SSD read first, then caps HDD at 2 concurrent reads.
+        let j_ssd = lanes.start_scheduled(2, true).unwrap();
+        let j0 = lanes.start_scheduled(2, true).unwrap();
+        let j1 = lanes.start_scheduled(2, true).unwrap();
+        assert_eq!((j_ssd.seq, j_ssd.hdd), (3, false));
+        assert_eq!((j0.seq, j0.hdd), (0, true));
+        assert_eq!((j1.seq, j1.hdd), (1, true));
+        assert_eq!(lanes.hdd_running, 2);
+        assert!(lanes.start_scheduled(2, true).is_none());
+        assert!(lanes.starved);
+        lanes.finish(&j0, Ok(()));
+        assert_eq!(lanes.hdd_running, 1);
+        let j2 = lanes.start_scheduled(2, true).unwrap();
+        assert_eq!((j2.seq, j2.hdd), (2, true));
+        lanes.finish(&j1, Ok(()));
+        lanes.finish(&j2, Ok(()));
+        lanes.finish(&j_ssd, Ok(()));
+        assert_eq!(lanes.hdd_running, 0);
+    }
+
+    #[test]
+    fn nextena_hdd_world_preempts_audio_and_sweeps_forward_offsets() {
+        let dummy = |source: usize, offset: u64, size: u32| Request {
+            options: MEMORY_SOURCE,
+            destination: std::ptr::null_mut(),
+            page_offset: 0,
+            destination_size: size,
+            source: source as *const c_void,
+            offset,
+            source_size: size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert_eq!(classify_media_tier(r"G:\levels.rpf", true), MediaTier::SsdFast);
+        assert_eq!(classify_media_tier(r"G:\pack\core_bvh4\core_bvh4.rpf", false), MediaTier::HddWorld);
+        assert_eq!(classify_media_tier(r"G:\pack\story000\story000.rpf", false), MediaTier::HddWorld);
+        assert_eq!(classify_media_tier(r"G:\audio.rpf", false), MediaTier::HddLow);
+        assert_eq!(classify_media_tier(r"G:\movies.rpf", false), MediaTier::HddLow);
+
+        let mut lanes = lanes(STAGING);
+        lanes.last_hdd_pos = Some((10, 50_000));
+        let mut lane = Lane::new(0, 16);
+        // Audio queued first, then scattered world offsets on file 10.
+        lane.reads.push_back((0, Read { request: dummy(20, 0, 4096), note: Note::default(), tier: MediaTier::HddLow }));
+        lane.reads.push_back((1, Read { request: dummy(10, 200_000, 4096), note: Note::default(), tier: MediaTier::HddWorld }));
+        lane.reads.push_back((2, Read { request: dummy(10, 10_000, 4096), note: Note::default(), tier: MediaTier::HddWorld }));
+        lane.reads.push_back((3, Read { request: dummy(10, 60_000, 4096), note: Note::default(), tier: MediaTier::HddWorld }));
+        lanes.lanes.insert(0, lane);
+
+        // Expect C-SCAN order on HddWorld from 50_000: 60_000 -> 200_000 -> wrap 10_000 -> finally audio (0).
+        let mut seqs = Vec::new();
+        for _ in 0..4 {
+            let job = lanes.start_scheduled(4, true).unwrap();
+            seqs.push(job.seq);
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(seqs, vec![3, 1, 2, 0]);
+    }
+
+    #[test]
+    fn nextena_smart_hdd_never_starves_oldest_status_batch() {
+        let dummy = |source: usize, offset: u64, size: u32| Request {
+            options: MEMORY_SOURCE,
+            destination: std::ptr::null_mut(),
+            page_offset: 0,
+            destination_size: size,
+            source: source as *const c_void,
+            offset,
+            source_size: size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let mut lanes = lanes(STAGING);
+        let mut lane = Lane::new(0, 16);
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        // SAFETY: an array we created.
+        unsafe { &(*array).state.entries[0] }.store(E_PENDING, Ordering::Release);
+        // Batch 1: seq 0 is audio (HddLow), status barrier at seq 1.
+        // Batch 2: seq 2 is world map (HddWorld).
+        lane.reads.push_back((0, Read { request: dummy(20, 0, 4096), note: Note::default(), tier: MediaTier::HddLow }));
+        lane.statuses.push_back((1, Status { array, index: 0, enqueued: 0 }));
+        lane.reads.push_back((2, Read { request: dummy(10, 0, 4096), note: Note::default(), tier: MediaTier::HddWorld }));
+        lanes.lanes.insert(0, lane);
+
+        // Batch 1's audio (seq 0) MUST run before Batch 2's world read (seq 2) so Batch 1's status retires!
+        let j0 = lanes.start_scheduled(4, true).unwrap();
+        assert_eq!(j0.seq, 0);
+        lanes.finish(&j0, Ok(()));
+        assert_eq!(result(array.cast(), 0), S_OK);
+        let j2 = lanes.start_scheduled(4, true).unwrap();
+        assert_eq!(j2.seq, 2);
+        lanes.finish(&j2, Ok(()));
     }
 }

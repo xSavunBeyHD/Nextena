@@ -142,28 +142,11 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     out
 }
 
-/// The host path, NUL-terminated, for `path` (without its NUL) if it is on
-/// a virtual drive.
-pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
-    let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
-        Some(rest) => (&VERBATIM[..], rest),
-        None => (&[][..], path),
-    };
-    let &[letter, colon, ..] = rest else {
-        return None;
-    };
-    if colon != u16::from(b':') {
-        return None;
-    }
-    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
-    let letter = u16::from(letter.to_ascii_uppercase());
-    let drives = drives();
-    let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
-    let tail = &rest[2..];
+fn join_root(prefix: &[u16], root: &[u16], tail: &[u16]) -> Vec<u16> {
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
-        return Some(out);
+        return out;
     }
     let mut out = prefix.to_vec();
     out.extend_from_slice(root);
@@ -180,7 +163,85 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         }
     }));
     out.push(0);
-    Some(out)
+    out
+}
+
+/// Optional read-only SSD overlay folder for virtual drive `G:`
+/// (`VICTORY_SSD_OVERLAY=<dir>`). Any existing regular file inside this
+/// directory shadows the matching path on `G:` without altering `game_dir`.
+fn ssd_overlay() -> Option<&'static [u16]> {
+    static OVERLAY: std::sync::OnceLock<Option<Vec<u16>>> = std::sync::OnceLock::new();
+    OVERLAY
+        .get_or_init(|| {
+            let dir = std::env::var_os("VICTORY_SSD_OVERLAY")?;
+            let path = Path::new(&dir);
+            if dir.is_empty() || !path.is_dir() {
+                return None;
+            }
+            tracing::info!(
+                overlay = %path.display(),
+                "virtual drive G: SSD overlay active (VICTORY_SSD_OVERLAY)"
+            );
+            Some(root_wide(path))
+        })
+        .as_deref()
+}
+
+fn overlay_has_file(candidate_nul: &[u16]) -> bool {
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    let attrs = host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(
+        candidate_nul.as_ptr(),
+    );
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+}
+
+fn translate_with_overlay(path: &[u16], overlay: Option<&[u16]>) -> Option<(Vec<u16>, bool)> {
+    let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
+        Some(rest) => (&VERBATIM[..], rest),
+        None => (&[][..], path),
+    };
+    let &[letter, colon, ..] = rest else {
+        return None;
+    };
+    if colon != u16::from(b':') {
+        return None;
+    }
+    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
+    let letter = u16::from(letter.to_ascii_uppercase());
+    let drives = drives();
+    let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
+    let tail = &rest[2..];
+    if letter == u16::from(b'G')
+        && let Some(ov) = overlay
+        && tail.iter().any(|c| !SEPARATORS.contains(c))
+    {
+        let candidate = join_root(prefix, ov, tail);
+        if overlay_has_file(&candidate) {
+            return Some((candidate, true));
+        }
+    }
+    Some((join_root(prefix, root, tail), false))
+}
+
+/// The host path, NUL-terminated, for `path` (without its NUL) if it is on
+/// a virtual drive.
+pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+    translate_with_overlay(path, ssd_overlay()).map(|(out, _)| out)
+}
+
+/// Whether `path` on virtual drive `G:` resolves to a file in
+/// `VICTORY_SSD_OVERLAY`.
+pub(crate) fn is_on_ssd_overlay(path: *const u16) -> bool {
+    if path.is_null() || ssd_overlay().is_none() {
+        return false;
+    }
+    // SAFETY: the title passes a NUL-terminated path.
+    let slice = unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        std::slice::from_raw_parts(path, len)
+    };
+    translate_with_overlay(slice, ssd_overlay()).is_some_and(|(_, hit)| hit)
 }
 
 /// A title's wide path: the host path when it is on a virtual drive, else
@@ -1082,5 +1143,32 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["present.txt"]);
+    }
+
+    #[test]
+    fn ssd_overlay_redirects_existing_files_only() {
+        let base = tempfile::tempdir().unwrap();
+        let overlay = tempfile::tempdir().unwrap();
+        std::fs::write(base.path().join("levels.rpf"), b"hdd").unwrap();
+        std::fs::write(base.path().join("audio.rpf"), b"hdd").unwrap();
+        std::fs::create_dir(base.path().join("data")).unwrap();
+        std::fs::write(overlay.path().join("levels.rpf"), b"ssd").unwrap();
+        std::fs::create_dir(overlay.path().join("data")).unwrap();
+
+        mount_at('G', base.path());
+        let ov = root_wide(overlay.path());
+
+        let w_no_nul = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let (p_hit, hit) = translate_with_overlay(&w_no_nul(r"G:\levels.rpf"), Some(&ov)).unwrap();
+        assert!(hit);
+        assert!(String::from_utf16_lossy(&p_hit[..p_hit.len() - 1]).starts_with(&overlay.path().display().to_string()));
+
+        let (p_miss, hit) = translate_with_overlay(&w_no_nul(r"G:\audio.rpf"), Some(&ov)).unwrap();
+        assert!(!hit);
+        assert!(String::from_utf16_lossy(&p_miss[..p_miss.len() - 1]).starts_with(&base.path().display().to_string()));
+
+        let (p_dir, hit) = translate_with_overlay(&w_no_nul(r"G:\data"), Some(&ov)).unwrap();
+        assert!(!hit);
+        assert!(String::from_utf16_lossy(&p_dir[..p_dir.len() - 1]).starts_with(&base.path().display().to_string()));
     }
 }
