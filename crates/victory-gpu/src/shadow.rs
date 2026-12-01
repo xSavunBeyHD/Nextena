@@ -534,6 +534,23 @@ fn card_all() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
 }
 
+/// Whether title buffer copies take their place on the card up to their own cap
+/// (`VICTORY_CARD_BUFFERS_MB`) even when VRAM is near budget (`VICTORY_CARD_BUFFERS_FIRST=1`;
+/// off by default). Prevents hot GPU buffers from being permanently exiled to slow PCIe RAM
+/// when textures momentarily spike VRAM on 8 GB cards.
+fn card_buffers_first() -> bool {
+    static FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FIRST.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_CARD_BUFFERS_FIRST").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "card copies of title buffers take VRAM up to their own cap before textures (VICTORY_CARD_BUFFERS_FIRST=1)"
+            );
+        }
+        on
+    })
+}
+
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() {
@@ -556,7 +573,8 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
-    if let Some([budget, used, ..]) = host.video_memory()
+    if !card_buffers_first()
+        && let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * hundredths
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
