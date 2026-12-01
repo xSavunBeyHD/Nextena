@@ -1327,6 +1327,62 @@ fn video_memory_percent() -> u64 {
     pct
 }
 
+/// Whether `desc` is UI / HUD / Menu / Pause Map screen art: a 2D title-filled
+/// texture whose width or height is not a power of two (e.g. 1920x1080,
+/// 2048x1152) or whose format is uncompressed 8-bit RGBA/BGRA/BGRX.
+/// Kept at full resolution even under `VICTORY_TEXTURE_MAX` and never held back
+/// behind world textures when VRAM is full (adapted from VIctory-NVIDIA 0ca3bd2e).
+#[cfg(windows)]
+pub(crate) fn is_screen_art(desc: &ResourceDesc) -> bool {
+    const TEXTURE_2D: u32 = 3;
+    desc.dimension == TEXTURE_2D
+        && desc.width > 0
+        && desc.height > 0
+        && fills(desc)
+        && (!desc.width.is_power_of_two()
+            || !u64::from(desc.height).is_power_of_two()
+            || matches!(desc.format, 27..=32 | 87..=88 | 90..=93))
+}
+
+/// [`is_screen_art`] from the raw 56-byte `[u32; 14]` resource description stored
+/// in a descriptor view.
+#[cfg(windows)]
+pub(crate) fn is_screen_art_raw(raw: &[u32; 14]) -> bool {
+    // SAFETY: `ResourceDesc` is `#[repr(C)]` and 56 bytes (`14 * 4`).
+    let desc = unsafe { raw.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    is_screen_art(&desc)
+}
+
+/// Hard dedicated-VRAM headroom margin (`VICTORY_VRAM_MARGIN_MB`, default `0`;
+/// e.g. `384` on 8 GB cards). When set, `room()` and `let_go_idle()` measure
+/// real DXGI dedicated VRAM against `budget - margin` (including empty pool
+/// block holes) and `pool.rs` drains sparse blocks with zero spares so the card
+/// never slams into 100 % WDDM paging.
+#[cfg(windows)]
+pub(crate) fn vram_margin_bytes() -> u64 {
+    static MARGIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        let mb = std::env::var("VICTORY_VRAM_MARGIN_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(4096);
+        if mb > 0 {
+            tracing::info!(margin_mb = mb, "hard VRAM margin active (VICTORY_VRAM_MARGIN_MB)");
+        }
+        mb << 20
+    })
+}
+
+/// Bytes by which dedicated VRAM `used` exceeds `budget - margin` (`0` if under).
+#[cfg(windows)]
+pub(crate) fn over_vram_line(budget: u64, used: u64, margin: u64) -> u64 {
+    if margin == 0 || budget == 0 {
+        return 0;
+    }
+    used.saturating_sub(budget.saturating_sub(margin))
+}
+
 /// How many of a streamed placed 2D texture's largest mips to skip so no side
 /// passes `VICTORY_TEXTURE_MAX` (0: uncapped; unset: 1024, then 512 from 95 %
 /// of the VRAM budget and 256 from 98 %, after `VIctory-vitesse` 7ada43b6).
@@ -1334,6 +1390,9 @@ fn video_memory_percent() -> u64 {
 /// the 90-94 % operating range.
 #[cfg(windows)]
 fn over_cap(desc: &ResourceDesc) -> u32 {
+    if is_screen_art(desc) {
+        return 0;
+    }
     static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let set = *SET.get_or_init(|| {
         std::env::var("VICTORY_TEXTURE_MAX")
@@ -1898,6 +1957,10 @@ fn room_now(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
+            let margin = vram_margin_bytes();
+            if over_vram_line(budget, used, margin) > 0 {
+                return false;
+            }
             // While the PC's memory is short, windows of title memory come
             // first: textures stop three points earlier, so the card keeps
             // room for them (`crate::shadow::ram_tight`).
@@ -2277,10 +2340,18 @@ pub(crate) fn let_go_idle() {
     } else {
         match memory {
             Some([budget, used, ..]) if keep => {
-                let used = used.saturating_sub(crate::pool::texture_room())
-                    + crate::shadow::card_room_kept()
-                    + targets_room_kept();
-                crate::residency::vram_keep(budget, used)
+                let margin = vram_margin_bytes();
+                let effective_used = if over_vram_line(budget, used, margin) > 0 {
+                    // Over the real DXGI margin line: count real dedicated VRAM
+                    // (including pool block holes) so idle textures drain smoothly
+                    // before Windows pages the card at 100 %.
+                    used + crate::shadow::card_room_kept() + targets_room_kept()
+                } else {
+                    used.saturating_sub(crate::pool::texture_room())
+                        + crate::shadow::card_room_kept()
+                        + targets_room_kept()
+                };
+                crate::residency::vram_keep(budget, effective_used)
             }
             _ => (crate::host::vram_idle_ms(memory), u64::MAX),
         }
@@ -2347,13 +2418,30 @@ pub(crate) fn let_go_idle() {
     } else {
         PART
     };
+    // Wall-clock time cap for one sweep pass (`VICTORY_SWEEP_BUDGET_MS`, default
+    // `12 ms`; `0`: uncapped) so holding the global `TEXTURES` mutex can never
+    // stall driving frames for 1–4 seconds.
+    static SWEEP_BUDGET_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let sweep_budget_ms = *SWEEP_BUDGET_MS.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_BUDGET_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(12)
+    });
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let mut lock_checks = 0usize;
     let mut stale_checks = 0usize;
+    let mut to_retire: Vec<std::sync::Arc<HostTexture>> = Vec::new();
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most || (most != u64::MAX && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
+            break;
+        }
+        if sweep_budget_ms > 0
+            && (looked & 31) == 31
+            && began.elapsed().as_millis() as u64 >= sweep_budget_ms
+        {
             break;
         }
         looked += 1;
@@ -2423,8 +2511,13 @@ pub(crate) fn let_go_idle() {
             if first.is_none() {
                 first = Some(at);
             }
-            crate::host::retire(host);
+            to_retire.push(host);
         }
+    }
+    // Release the global `TEXTURES` lock before retiring evicted copies.
+    drop(all);
+    for host in to_retire {
+        crate::host::retire(host);
     }
     if most != u64::MAX {
         if bytes >= most || bytes >= MIN_PRESSURE_SWEEP_PROGRESS_BYTES {

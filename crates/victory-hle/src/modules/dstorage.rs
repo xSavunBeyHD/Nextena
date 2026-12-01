@@ -285,12 +285,14 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // Files.
 
 /// Nextena media scheduling tier: NVMe SSD reads always fly unbounded;
-/// HDD world/map/BVH/texture/anim archives always preempt HDD audio/movies.
+/// HDD critical map/terrain/road/UI archives preempt secondary world assets,
+/// which in turn preempt peds/weapons/audio/movies/navmeshes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum MediaTier {
     SsdFast = 0,
-    HddWorld = 1,
-    HddLow = 2,
+    HddCritical = 1,
+    HddWorld = 2,
+    HddLow = 3,
 }
 
 impl MediaTier {
@@ -303,16 +305,30 @@ fn classify_media_tier(path: &str, ssd_overlay: bool) -> MediaTier {
     if ssd_overlay {
         return MediaTier::SsdFast;
     }
-    let lower = path.to_ascii_lowercase();
+    let lower = path.to_ascii_lowercase().replace('/', "\\");
     if lower.ends_with("audio.rpf")
         || lower.ends_with("movies.rpf")
         || lower.ends_with("navmeshes.rpf")
         || lower.contains("\\audio\\")
-        || lower.contains("/audio/")
         || lower.contains("\\movies\\")
-        || lower.contains("/movies/")
+        || lower.contains("\\ttdb\\peds\\")
+        || lower.contains("\\ttdb\\weapons\\")
+        || lower.ends_with("octa_imposters.ttpf")
     {
         MediaTier::HddLow
+    } else if lower.contains("\\ttdb\\terrain\\")
+        || lower.contains("\\ttdb\\maps\\")
+        || lower.contains("\\ttdb\\ui\\")
+        || lower.ends_with("\\levels.rpf")
+        || lower.ends_with(":levels.rpf")
+        || lower.ends_with("\\textures.rpf")
+        || lower.ends_with("\\data.rpf")
+        || lower.ends_with("\\shaders.rpf")
+        || lower.ends_with("\\script.rpf")
+        || lower.ends_with("\\common.rpf")
+        || lower.ends_with("\\appdata0.rpf")
+    {
+        MediaTier::HddCritical
     } else {
         MediaTier::HddWorld
     }
@@ -2792,8 +2808,14 @@ mod tests {
             name: std::ptr::null(),
         };
         assert_eq!(classify_media_tier(r"G:\levels.rpf", true), MediaTier::SsdFast);
+        assert_eq!(classify_media_tier(r"G:\levels.rpf", false), MediaTier::HddCritical);
+        assert_eq!(classify_media_tier(r"G:\.\data\ttdb\terrain\ttdb_terrain_0_7.ttpf", false), MediaTier::HddCritical);
+        assert_eq!(classify_media_tier(r"G:\.\data\ttdb\maps\ttdb_maps_0_7.ttpf", false), MediaTier::HddCritical);
+        assert_eq!(classify_media_tier(r"G:\.\data\ttdb\ui\ttdb_ui.ttpf", false), MediaTier::HddCritical);
         assert_eq!(classify_media_tier(r"G:\pack\core_bvh4\core_bvh4.rpf", false), MediaTier::HddWorld);
         assert_eq!(classify_media_tier(r"G:\pack\story000\story000.rpf", false), MediaTier::HddWorld);
+        assert_eq!(classify_media_tier(r"G:\.\data\ttdb\peds\ttdb_peds_0_3.ttpf", false), MediaTier::HddLow);
+        assert_eq!(classify_media_tier(r"G:\.\data\ttdb\weapons\ttdb_weapons.ttpf", false), MediaTier::HddLow);
         assert_eq!(classify_media_tier(r"G:\audio.rpf", false), MediaTier::HddLow);
         assert_eq!(classify_media_tier(r"G:\movies.rpf", false), MediaTier::HddLow);
 

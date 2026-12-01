@@ -340,6 +340,33 @@ fn one_pad() -> bool {
     std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
 }
 
+/// Apply standard XInput trigger (`30/255`) and mild stick (`2500/32767`)
+/// deadzones (`VICTORY_PAD_DEADZONE`, default ON in runtime, `=0` raw).
+/// Prevents worn triggers (e.g. Logitech F310) from phantom braking/reversing.
+#[cfg(windows)]
+fn pad_deadzone() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_PAD_DEADZONE").is_none_or(|v| v != "0"));
+    *ON
+}
+
+/// When a physical XInput controller is connected in `one_pad` mode, disarm
+/// PC mouse-look/mouse-triggers and `in_car` W/S trigger emulation so accidental
+/// mouse clicks (RMB=LT brake) or focus changes never fight the controller,
+/// while still forwarding keyboard `Esc` (Menu) and the full `KEYBOARD` device
+/// (`VICTORY_PAD_PRIORITY`, default ON in runtime, `=0` for legacy merge).
+fn pad_priority() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_PAD_PRIORITY").is_none_or(|v| v != "0"));
+    *ON
+}
+
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -694,7 +721,12 @@ impl Hub {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
-            let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
+            let any_real_pad = pads.iter().any(Option::is_some);
+            let stand_in_active = if any_real_pad && pad_priority() {
+                false
+            } else {
+                self.one_pad || !any_real_pad
+            };
             let mouse = source.mouse_pad(stand_in_active);
             (pads, keys, mouse)
         };
@@ -760,13 +792,24 @@ impl State {
         } else {
             merged(fallback(&keys), mouse)
         };
+        let any_pad = pads.iter().any(Option::is_some);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(stand_in, merged);
+            let pad = if any_pad && pad_priority() {
+                // Keep real controller authoritative; only allow keyboard Esc
+                // (MENU) to pass through on the virtual pad while KEYBOARD
+                // remains fully active for Alt+F4 / F1 / hotkeys.
+                let mut esc_only = PadState::default();
+                if keys.iter().any(|k| k.virtual_key == 0x1B) {
+                    esc_only.buttons |= MENU;
+                }
+                pads.into_iter().flatten().fold(esc_only, merged)
+            } else {
+                pads.into_iter().flatten().fold(stand_in, merged)
+            };
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
         }
-        let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
@@ -1415,8 +1458,9 @@ mod host {
 
     use super::*;
 
-    /// Asking XInput about an empty slot is slow; look again this often.
-    const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
+    /// Asking XInput about an empty slot is slow; recheck every 150 ms so a
+    /// brief USB hiccup recovers rapidly without a 1-second control freeze.
+    const EMPTY_SLOT_RECHECK: Duration = Duration::from_millis(150);
 
     const BUTTONS: [(u16, u32); 14] = [
         (XINPUT_GAMEPAD_START, MENU),
@@ -1435,21 +1479,54 @@ mod host {
         (XINPUT_GAMEPAD_RIGHT_THUMB, RIGHT_STICK),
     ];
 
-    /// Raw values, no dead zone: titles apply their own.
-    pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
-        let stick = |v: i16| (f32::from(v) / 32767.0).max(-1.0);
+    /// Standard XInput trigger threshold (30/255) and mild thumbstick deadzone
+    /// (2500/32767, ~7.6%) with smooth linear rescaling.
+    const TRIGGER_DEADZONE: u8 = 30;
+    const STICK_DEADZONE: f32 = 2500.0 / 32767.0;
+
+    fn apply_trigger(raw: u8, deadzone: bool) -> f32 {
+        if !deadzone {
+            return f32::from(raw) / 255.0;
+        }
+        if raw <= TRIGGER_DEADZONE {
+            0.0
+        } else {
+            f32::from(raw - TRIGGER_DEADZONE) / f32::from(255 - TRIGGER_DEADZONE)
+        }
+    }
+
+    fn apply_stick(raw: i16, deadzone: bool) -> f32 {
+        let v = (f32::from(raw) / 32767.0).max(-1.0);
+        if !deadzone {
+            return v;
+        }
+        let mag = v.abs();
+        if mag <= STICK_DEADZONE {
+            0.0
+        } else {
+            v.signum() * ((mag - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)).min(1.0)
+        }
+    }
+
+    /// Converts an XInput gamepad reading, applying deadzone when `deadzone` is true.
+    pub(super) fn convert_with_deadzone(pad: &XINPUT_GAMEPAD, deadzone: bool) -> PadState {
         PadState {
             buttons: BUTTONS
                 .iter()
                 .filter(|(host, _)| pad.wButtons & host != 0)
                 .fold(0, |all, (_, bit)| all | bit),
-            left_trigger: f32::from(pad.bLeftTrigger) / 255.0,
-            right_trigger: f32::from(pad.bRightTrigger) / 255.0,
-            left_x: stick(pad.sThumbLX),
-            left_y: stick(pad.sThumbLY),
-            right_x: stick(pad.sThumbRX),
-            right_y: stick(pad.sThumbRY),
+            left_trigger: apply_trigger(pad.bLeftTrigger, deadzone),
+            right_trigger: apply_trigger(pad.bRightTrigger, deadzone),
+            left_x: apply_stick(pad.sThumbLX, deadzone),
+            left_y: apply_stick(pad.sThumbLY, deadzone),
+            right_x: apply_stick(pad.sThumbRX, deadzone),
+            right_y: apply_stick(pad.sThumbRY, deadzone),
         }
+    }
+
+    /// Converts an XInput gamepad reading using the runtime `VICTORY_PAD_DEADZONE` policy.
+    pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
+        convert_with_deadzone(pad, pad_deadzone())
     }
 
     #[derive(Default)]
@@ -2374,5 +2451,36 @@ mod tests {
         host.lock().unwrap().pads[0] = None;
         hub.poll();
         assert_eq!(host.lock().unwrap().mouse_active_log.last(), Some(&true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn xinput_deadzone_filters_trigger_and_stick_drift() {
+        use windows_sys::Win32::UI::Input::XboxController::XINPUT_GAMEPAD;
+        let drifted = XINPUT_GAMEPAD {
+            wButtons: 0,
+            bLeftTrigger: 22,
+            bRightTrigger: 30,
+            sThumbLX: 2000,
+            sThumbLY: -2400,
+            sThumbRX: 32767,
+            sThumbRY: -32768,
+        };
+        let clean = host::convert_with_deadzone(&drifted, true);
+        assert_eq!(clean.left_trigger, 0.0);
+        assert_eq!(clean.right_trigger, 0.0);
+        assert_eq!(clean.left_x, 0.0);
+        assert_eq!(clean.left_y, 0.0);
+        assert!((clean.right_x - 1.0).abs() < 1e-4);
+        assert!((clean.right_y + 1.0).abs() < 1e-4);
+
+        let pressed = XINPUT_GAMEPAD {
+            bLeftTrigger: 255,
+            bRightTrigger: 142,
+            ..Default::default()
+        };
+        let active = host::convert_with_deadzone(&pressed, true);
+        assert!((active.left_trigger - 1.0).abs() < 1e-4);
+        assert!(active.right_trigger > 0.45 && active.right_trigger < 0.55);
     }
 }

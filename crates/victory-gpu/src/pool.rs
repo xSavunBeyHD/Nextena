@@ -79,13 +79,27 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
     let residency = crate::residency::on();
     let keep_textures = crate::host::keep_freed() && !(residency && host_pressure);
     let policy = crate::residency::vram_policy();
-    let limit = spares_for(memory, keep_textures, policy.pool_reclaim_percent, policy.pool_spare_kept);
+    let margin = crate::resource::vram_margin_bytes();
+    let over_line = margin > 0
+        && memory.is_some_and(|[budget, used, ..]| {
+            budget > 0 && crate::resource::over_vram_line(budget, used, margin) > 0
+        });
+    let limit = if over_line {
+        0
+    } else {
+        spares_for(memory, keep_textures, policy.pool_reclaim_percent, policy.pool_spare_kept)
+    };
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
-    if (residency || (reclaim_on() && limit < policy.pool_spare_kept))
+    if (over_line || residency || (reclaim_on() && limit < policy.pool_spare_kept))
         && let Ok(mut pool) = TEXTURES.try_lock()
     {
+        pool.drain_sparse = over_line;
         pool.reclaim(tick, limit, true);
+    } else if !over_line
+        && let Ok(mut pool) = TEXTURES.try_lock()
+    {
+        pool.drain_sparse = false;
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = staging_spares(limit, host_pressure, crate::residency::critical_commit());
@@ -296,9 +310,14 @@ struct Pool<B> {
     retry_growth_at: u64,
     rest: u64,
     sizing: BlockSizing,
+    /// When over the hard VRAM margin line: skip pre-allocating ahead blocks and
+    /// pack strictly into dense blocks first so sparse blocks drain to 0 and
+    /// return to DXGI immediately.
+    drain_sparse: bool,
 }
 
 impl<B: Clone> Pool<B> {
+    #[cfg_attr(not(test), allow(dead_code))]
     const fn new(most: usize) -> Pool<B> {
         Self::with_rest(most, REST)
     }
@@ -313,6 +332,7 @@ impl<B: Clone> Pool<B> {
             retry_growth_at: 0,
             rest: REST,
             sizing: BlockSizing::TexturePool,
+            drain_sparse: false,
         }
     }
 
@@ -326,6 +346,7 @@ impl<B: Clone> Pool<B> {
             retry_growth_at: 0,
             rest,
             sizing: BlockSizing::Fixed(BLOCK),
+            drain_sparse: false,
         }
     }
 
@@ -340,6 +361,7 @@ impl<B: Clone> Pool<B> {
             retry_growth_at: 0,
             rest,
             sizing: BlockSizing::Fixed(block_bytes),
+            drain_sparse: false,
         }
     }
 
@@ -418,7 +440,7 @@ impl<B: Clone> Pool<B> {
             }
         };
         self.unavailable += len;
-        if ripe.ahead > 0 {
+        if ripe.ahead > 0 && !self.drain_sparse {
             if !ripe.is(self.blocks[i].as_ref()?) {
                 let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_power_of_two() {

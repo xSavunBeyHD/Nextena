@@ -3381,7 +3381,30 @@ impl State {
                         _ => false,
                     }
                 };
-                if !has_its_texture && !swaps && !reduced {
+                // Always allow small UI / Pause Map / HUD screen-art textures
+                // through even when VRAM is temporarily full (capped at 8 MiB/frame)
+                // so menus and the pause map never get stuck on a blank blurry screen.
+                let screen_art = !has_its_texture && !swaps && !reduced && {
+                    match heap.handle(index).and_then(crate::descriptor::view) {
+                        Some(View::Placed(false, resource, _))
+                            if resource[0] != 1 && crate::resource::is_screen_art_raw(&resource) =>
+                        {
+                            static UI_BUDGET: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
+                            let bytes = there.map_or(0, |b| b as u64).max(1);
+                            let mut s = UI_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+                            if s.0 != frame {
+                                *s = (frame, 0);
+                            }
+                            let ok = s.1 + bytes <= 8 << 20;
+                            if ok {
+                                s.1 += bytes;
+                            }
+                            ok
+                        }
+                        _ => false,
+                    }
+                };
+                if !has_its_texture && !swaps && !reduced && !screen_art {
                     refused += 1;
                     crate::descriptor::host::TEX_HEALTH[4].fetch_add(1, Ordering::Relaxed);
                     if full_card_pass() {
