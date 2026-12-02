@@ -387,6 +387,7 @@ struct CoalesceConfig {
 }
 
 impl CoalesceConfig {
+    #[cfg(test)]
     const OFF: CoalesceConfig = CoalesceConfig {
         enabled: false,
         hdd_gap_bytes: 0,

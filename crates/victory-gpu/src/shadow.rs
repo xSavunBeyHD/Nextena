@@ -560,6 +560,21 @@ fn card_buffers_first() -> bool {
     })
 }
 
+/// Per-size ceiling inside `VICTORY_CARD_BUFFERS_MB` (`most`): buffers smaller
+/// than 1 MiB may use at most 65% of the card-buffer budget so they can never
+/// crowd out `>= 1 MiB` hot shader-written buffers (which otherwise spill into
+/// PC RAM and cost ~145 MB/frame of CPU snapshotting + ~11 ms/frame of CPU
+/// readback scanning).
+#[cfg(any(windows, test))]
+fn card_buffer_cap_for_size(size: u64, most: u64) -> u64 {
+    const ONE_MIB: u64 = 1 << 20;
+    if size >= ONE_MIB {
+        most
+    } else {
+        (most / 100) * 65
+    }
+}
+
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() {
@@ -567,6 +582,10 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     }
     let (least, most) = card_limits();
     if size < least || size >= 1 << 30 {
+        return None;
+    }
+    let cap = card_buffer_cap_for_size(size, most);
+    if cap == 0 {
         return None;
     }
     let host = host()?;
@@ -608,7 +627,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
+    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > cap {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
@@ -7066,6 +7085,22 @@ mod window_tests {
         let (same, empty) = super::freed_placed_since(after);
         assert_eq!(same, after);
         assert_eq!(empty, Some(Vec::new()));
+    }
+
+    #[test]
+    fn large_card_buffers_reserve_headroom_from_small_buffers() {
+        const MIB: u64 = 1 << 20;
+        let most = 640 * MIB;
+        // Small buffers (< 1 MiB) cap at 65% (416 MiB), reserving 224 MiB for >= 1 MiB shader-written buffers.
+        assert_eq!(super::card_buffer_cap_for_size(128 << 10, most), (most / 100) * 65);
+        assert_eq!(super::card_buffer_cap_for_size(512 << 10, most), (most / 100) * 65);
+        assert_eq!(super::card_buffer_cap_for_size(MIB - 1, most), (most / 100) * 65);
+        // Large buffers (>= 1 MiB) can use 100% of `most`.
+        assert_eq!(super::card_buffer_cap_for_size(MIB, most), most);
+        assert_eq!(super::card_buffer_cap_for_size(16 * MIB, most), most);
+        // Zero cap stays zero for all sizes.
+        assert_eq!(super::card_buffer_cap_for_size(MIB, 0), 0);
+        assert_eq!(super::card_buffer_cap_for_size(512 << 10, 0), 0);
     }
 }
 
