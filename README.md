@@ -1,116 +1,178 @@
-# VIctory AMD
+# Nextena (v0.5.5)
 
-An AMD Radeon-focused fork of the VIctory Xbox Series compatibility layer, tuned for stable frame pacing and a one-click launcher.
+An AMD Radeon & mid-range PC focused fork of the **VIctory** Xbox Series (Scarlett) D3D12 compatibility layer (built on `eikkapine/victory-amd`), engineered for **8 GB VRAM GPUs**, **16 GB RAM hosts**, and **HDD + NVMe hybrid storage**.
 
-This repository and its releases contain no game content. You supply the files yourself.
+> **Important:** This repository and its releases contain **no game content, assets, or proprietary binaries**. You must supply your own legally obtained Xbox Series files at runtime.
+
+---
+
+## Why Nextena?
+
+Standard Windows D3D12 translation layers for unified-memory console titles tend to overflow 8 GB GPUs (triggering heavy WDDM PCIe paging), starve HDD/hybrid streaming queues, or leave roads, vehicles, and world surfaces black under VRAM pressure.
+
+**Nextena** focuses on keeping constrained PCs playable, sharp, and OOM-free through five core subsystems:
+
+### 1. DirectStorage Read-Coalescing, Smart HDD Elevator & SSD Overlay
+- **Read Coalescing (`VICTORY_DSTORAGE_COALESCE=1`):** Merges adjacent DirectStorage file reads into contiguous batches (up to 2 MiB per read; 256 KiB gap threshold on HDD, 64 KiB on SSD), dramatically cutting disk seeks (200,000+ seeks saved in typical open-world driving sessions) with zero extra disk usage.
+- **4-Tier Terrain & Map Priority + Smart HDD Elevator (`VICTORY_DSTORAGE_SMART_HDD=1`):** Prioritizes map, terrain, and road streaming requests ahead of background bulk reads and orders HDD seeks sequentially.
+- **Selective NVMe SSD Overlay (`VICTORY_SSD_OVERLAY=<dir>`):** Lets you keep the main installation on a large HDD while transparently redirecting hot map/streaming directories onto a small NVMe SSD partition.
+
+### 2. Zero-Black 2-Tier VRAM & Pressure-Guarded Texture Engine
+- **Pressure-Budget Guard (`pressure_budget_ok`):** Admits fallback texture uploads only when reusable free pool space exists or live DXGI usage stays below budget — preventing 8 GB GPUs from spiraling into 8.5+ GB WDDM thrashing.
+- **Zero-Black Low-Mip Fallback (`VICTORY_PRESSURE_LEVELS`):** When VRAM is temporarily full, textures upload at a reduced mip level instead of staying black, then automatically upgrade back to full sharpness through a 4x faster `REDUCED_UPGRADES` queue once room returns.
+- **Guaranteed Road/Asphalt & Vehicle Decal Admission:** Under VRAM pressure, `Texture2DArray` road/asphalt/terrain splat layers (`<= 8 MiB`) and non-2D vehicle decals/probes/LUTs (`<= 512 KiB`) are admitted through dedicated bounded passes so roads and cars do not render as black patches.
+- **UI / HUD / Pause Map Full-Res Protection (`is_screen_art`):** Non-power-of-two and uncompressed RGBA/BGRA screen art is kept at full resolution even when `VICTORY_TEXTURE_MAX` is active.
+- **Hard VRAM Margin (`VICTORY_VRAM_MARGIN_MB`) & Configurable Pool Blocks (`VICTORY_POOL_BLOCK_MB`):** Enforces dedicated VRAM headroom (`budget - margin`) and supports 16 / 32 / 64 MiB texture pool blocks with sparse-block draining and unlocked free-pool reuse.
+
+### 3. Memory & Shared RAM Efficiency (16 GB Host Safe)
+- **Shared Command Allocator Pool (`VICTORY_ALLOCATOR_POOL=1`):** Reuses D3D12 command allocators across command lists (`VICTORY_ALLOCATOR_APPENDS`), cutting shared system RAM overhead by **2–3 GB**.
+- **2-Tier Card-Buffer Reservation (`VICTORY_CARD_BUFFERS_FIRST=1`):** Reserves the top 35% of card-buffer VRAM for `>= 1 MiB` shader-written buffers so critical GPU buffers are not evicted by small transient allocations.
+- **Persistent Texture Store (`VICTORY_TEXTURE_STORE`):** Caches detiled high-mip textures on disk and in a bounded RAM cache (`VICTORY_TEXTURE_STORE_RAM_MB`, safe 16 GB host cap) for faster startup clarity and revisit streaming.
+- **Surgical `BufferSweep` & 12 ms Sweep Cap (`VICTORY_SWEEP_BUDGET_MS`):** Prevents long frame-time spikes during memory sweeps and stamps remapped pages in the port journal to eliminate respawn/remap buffer corruption.
+
+### 4. Rendering, Stability & Input Fixes
+- **Foxhound & `bymsec` Ports:** Per-pipeline completion tracking, in-place `join_ranges`, ambient floor (`VICTORY_AMBIENT_FLOOR`), and HDR clamp.
+- **AMD OOM Hardening:** Fixes AMD `HostList::close` `E_FAIL` out-of-memory crashes and adds retry handling for `upload_buffer` OOM events.
+- **XInput Deadzone & Controller Priority (`VICTORY_LT_DEADZONE`, `VICTORY_PAD_PRIORITY`):** Eliminates resting-trigger drift on controllers such as the Logitech F310.
+
+### 5. One-Click GUI Launcher & CLI Manager
+- **`scripts/Nextena_Launcher.ps1`:** Dark-themed Windows Forms launcher with hardware auto-detection (CPU threads, RAM, GPU VRAM via DXGI/registry, HDD/SSD media type, F310 detection), console profile selector, resolution/upscaler/Frame Gen controls, texture resolution & mip-pressure controls, Shader Warmer, and built-in Log Diagnostics report.
+- **`scripts/Nextena_Manager.ps1`:** Interactive CLI tool for hardware inspection, auto-optimization, shader warming, and session telemetry diagnostics.
+
+---
 
 ## Requirements
 
-| | Minimum | Recommended |
-|---|---|---|
-| GPU | AMD RDNA2 (RX 6000) with mesh shaders | RDNA3 (RX 7000) or RDNA4 (RX 9000) |
-| VRAM | 8 GB | 16 GB or more |
-| RAM | 16 GB, pagefile on an SSD | 32 GB |
-| OS | Windows 10 (64-bit) | Windows 11 |
-| Driver | Current AMD Adrenalin | Current AMD Adrenalin |
+| Component | Minimum | Recommended |
+| :--- | :--- | :--- |
+| **GPU** | AMD RDNA2 (RX 6000) with Mesh Shaders, 8 GB VRAM | AMD RDNA3 (RX 7000) / RDNA4 (RX 9000), 16 GB+ VRAM |
+| **RAM** | 16 GB + SSD pagefile | 32 GB |
+| **Storage** | HDD + optional NVMe SSD overlay | NVMe SSD |
+| **OS** | Windows 10 (64-bit) | Windows 11 (64-bit) |
+| **Driver** | Current AMD Adrenalin | Current AMD Adrenalin |
 
-NVIDIA and Intel GPUs are not supported.
+> **Note:** Built and tuned specifically for **AMD Radeon (RDNA2/3/4)** on Windows D3D12. NVIDIA and Intel GPUs are not officially supported by this fork.
 
-## Quick start
+---
 
-1. Download the latest zip from [Releases](../../releases) and extract it to a folder on an SSD.
-2. Run `VIctory Launcher.cmd`.
-3. Click `...` next to **Game folder** and pick the folder of your own copy of the game: the one with `game_scarlett_master.exe` and `MicrosoftGame.config` in it.
-4. Click **Warm Shaders** once and let it finish, then click **PLAY**.
+## Building from Source
 
-The launcher detects your GPU generation, VRAM, RAM and CPU threads and picks settings to match. Settings are saved to `victory.ini` next to the launcher.
+Requires the Rust toolchain (`rust-toolchain.toml`) and MSVC build tools on Windows:
 
-## Launcher options
+```powershell
+git clone <your-repo-url>
+cd Nextena
+cargo build --release -p victory
+```
 
-| Option | Choices | Notes |
-|---|---|---|
-| Quality | Auto, High, Medium, Low | Auto: High on 16 GB+ VRAM, Medium on 12 GB, Low below |
-| Resolution | Auto, 1080p, 1440p, 4K | Auto: the profile's own size (Series S 1080p with FSR from 720p, Series X 4K). Another size: the game renders and lays out its HUD for it (the free VI-Ultrawide mod, downloaded once); the game's own upscaler is used then |
-| Console profile | Auto, Series X, Series S | Auto: Series X needs 32 GB RAM and 16 GB VRAM; otherwise Series S |
-| Frame rate | Locked 30, Locked 30 + Frame Gen, Uncapped (unstable) | Frame Gen uses AMD FidelityFX |
-| Ray tracing | Off, Software | Software costs performance |
-| Window | Borderless, Windowed | |
-| F3 overlay at start | Off, On | F3 toggles it in game either way |
-| Mouse and keyboard | On, Off | |
-| Ultrawide | Off, On | Auto: on a monitor wider than 16:9 the free VI-Ultrawide mod is downloaded once (hash-checked) for the right resolution, FOV and HUD |
-| Advanced switches | `VICTORY_NAME=value` or `MIMALLOC_NAME=value` pairs | `;` separated (values may contain spaces); for testing only |
+The compiled binary will be placed at `target\release\victory.exe`.
 
-| Button | What it does |
-|---|---|
-| PLAY | Starts the game with the settings above |
-| Warm Shaders | Builds the shader cache ahead of time (run once, and after updates) |
-| Fix Shaders | Moves the shader cache aside so it is rebuilt; run Warm Shaders next |
-| Import Save | Imports a save from a zip |
-| Logs | Opens the `logs` folder (one run log and settings file per launch) |
-| Updates | Checks this repository's GitHub releases for a newer version |
+For diagnostic builds:
+```powershell
+cargo build --profile diag -p victory --features diagnostics
+```
+
+---
+
+## Quick Start
+
+1. Place `victory.exe` alongside `scripts\Nextena_Launcher.ps1`, the `D3D12` Agility SDK folder, and the `fidelityfx` SDK folder.
+2. Launch **`Nextena_Launcher.ps1`** (or run `victory.exe run --console series-s "<path>\game_scarlett_master.exe" --execute`).
+3. Click **Sec...** next to **Oyun Klasoru** and select the folder containing your own `game_scarlett_master.exe` and `MicrosoftGame.config`.
+4. Click **Shader Isit** (Warm Shaders) once before your first session.
+5. Click **OYUNU BASLAT**.
+
+All settings are saved to `victory.ini` next to the launcher. Every run writes `logs\run-<timestamp>.log`, `logs\frames-<timestamp>.csv`, and `logs\settings-<timestamp>.txt`.
+
+---
+
+## Nextena Environment Variables Reference
+
+All switches can be set in the environment or in `victory.ini` under `Extra=KEY=VAL;...`:
+
+### Storage & DirectStorage
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VICTORY_DSTORAGE_COALESCE` | `1` | Coalesce adjacent DirectStorage reads up to 2 MiB (cuts HDD/SSD seeks) |
+| `VICTORY_DSTORAGE_SMART_HDD` | `1` | Smart HDD elevator + 4-tier terrain/map streaming priority |
+| `VICTORY_DSTORAGE_HDD_CONCURRENCY` | `2` | Concurrent DirectStorage I/O queues on HDD |
+| `VICTORY_DSTORAGE_STAGING_MB` | `64` | DirectStorage staging buffer size in MiB |
+| `VICTORY_SSD_OVERLAY` | *(unset)* | Optional NVMe SSD overlay directory (e.g. `D:\VIctory_SSD_Map`) |
+
+### Textures, VRAM & Streaming
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VICTORY_TEXTURE_MAX` | `1024` (auto) | Max 2D texture dimension (`0` = uncapped original, `512`/`768`/`1024`/`2048`) |
+| `VICTORY_PRESSURE_LEVELS` | `2` | Mip levels skipped under VRAM pressure (`0` = off, `1` = sharp fallback, `2` = 8 GB balanced) |
+| `VICTORY_VRAM_MARGIN_MB` | `0` | Hard dedicated VRAM headroom below DXGI budget (e.g. `256`–`384` on 8 GB GPUs) |
+| `VICTORY_TEXTURE_ROOM_PERCENT` | auto | VRAM budget % ceiling for admitting new textures (`50`–`97`) |
+| `VICTORY_TEXTURE_KEEP_PERCENT` | auto | VRAM budget % watermark before idle textures are evicted (`40`–`95`) |
+| `VICTORY_TEXTURE_AWAY_MS` | `10000` | Idle time (ms) before unseen textures are eligible for eviction (`3500`–`4000` for fast driving on 8 GB) |
+| `VICTORY_EARLY_TEXTURES_MS` | `12` | Per-frame time budget (ms) for early bindless texture pre-uploads (e.g. `45`) |
+| `VICTORY_TEXTURE_STAGE_MS` | `250` | Max time (ms) per staging pass before deferring backlog (e.g. `500`) |
+| `VICTORY_TEXTURE_LOOK_MS` | `350` | Polling interval (ms) for pending texture descriptor slots (e.g. `120`) |
+| `VICTORY_TEXTURE_STORE` | *(unset)* | Folder path for persistent detiled texture cache |
+| `VICTORY_TEXTURE_STORE_RAM_MB` | auto | In-memory cap (MiB) for `VICTORY_TEXTURE_STORE` (`64`–`8192`) |
+| `VICTORY_POOL_BLOCK_MB` | `64` | Texture pool heap block size in MiB (`16`, `32`, or `64`) |
+
+### Memory, Buffers & Lighting
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VICTORY_ALLOCATOR_POOL` | `0` | Enable shared D3D12 command allocator pool (`1` saves 2–3 GB shared RAM) |
+| `VICTORY_ALLOCATOR_APPENDS` | `32` | Max command allocator pool depth |
+| `VICTORY_CARD_BUFFERS_FIRST` | `0` | Prioritize shader-written card buffers in VRAM (2-tier 35% reservation) |
+| `VICTORY_SWEEP_BUDGET_MS` | `0` | Max ms per frame spent in `BufferSweep` (e.g. `12`) |
+| `VICTORY_AMBIENT_FLOOR` | `0.0` | Minimum ambient lighting floor (e.g. `0.32`, ported from `bymsec`) |
+| `VICTORY_FIDELITYFX_FRAMEGEN` | `0` | AMD FidelityFX Frame Generation (`0` = Off, `1` = FSR 3 FG, `4` = FSR 4 FG) |
+| `VICTORY_FSR_VERSION` | auto | Force FSR version (`3` for FSR 3.1 on RDNA2/3) |
+
+### Input
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VICTORY_LT_DEADZONE` | `0` | Left-trigger deadzone (`0`–`200`, e.g. `115` for Logitech F310 resting drift) |
+| `VICTORY_PAD_PRIORITY` | `0` | Preferred XInput controller index |
+
+---
 
 ## Controls
 
-Keyboard and mouse work when the launcher's **Mouse and keyboard** is On (the default). Click in the game window to turn mouse look on.
-
 | Key | Action | Controller |
-|---|---|---|
-| W A S D | Move | Left stick |
-| Mouse | Look (F2 or `~` toggles mouse look; Esc frees the cursor) | Right stick |
-| Left mouse | Shoot / attack | RT |
-| Right mouse | Aim | LT |
-| Middle mouse, C, Caps Lock | Look behind / special | R3 |
-| Mouse wheel | Weapon wheel (move the mouse to pick) | LB held |
-| Tab | Weapon wheel | LB |
-| Shift | Sprint | A |
-| Space | Jump / climb / vault | X |
-| R | Reload / melee | B |
-| F | Enter / exit vehicle | Y |
-| Q | Take cover / handbrake | RB |
-| Ctrl | Crouch / stealth / horn | L3 |
-| E, Right arrow | Interact / talk | D-pad right |
-| M, Up arrow | Phone | D-pad up |
-| Z, Down arrow | Minimap / character wheel | D-pad down |
-| G, Left arrow | Throw / context | D-pad left |
-| V | Change camera | View |
-| Esc, P | Pause / map | Menu |
-| Enter / Backspace | Confirm / back in menus | A / B |
-| I J K L | Look (keys) | Right stick |
-| F3 | FPS / stats overlay | |
-| F11 or Alt+Enter | Borderless fullscreen on/off | |
+| :--- | :--- | :--- |
+| `W A S D` | Move | Left stick |
+| `Mouse` | Look (`F2` or `~` toggles mouse look; `Esc` frees cursor) | Right stick |
+| `Left Click` / `Right Click` | Fire / Aim | `RT` / `LT` |
+| `Shift` / `Space` / `Ctrl` | Sprint / Jump / Crouch & Horn | `A` / `X` / `L3` |
+| `F` / `Q` / `R` | Enter-Exit Vehicle / Cover-Handbrake / Reload | `Y` / `RB` / `B` |
+| `Tab` / `Mouse Wheel` | Weapon wheel | `LB` |
+| `E` / `M` / `Z` / `G` | Interact / Phone / Minimap / Context | D-pad |
+| `V` / `C` | Camera / Look behind | `View` / `R3` |
+| `F3` | Toggle performance HUD overlay | — |
+| `F11` / `Alt+Enter` | Toggle borderless fullscreen | — |
 
-**In a vehicle** (after F): W / S are gas and brake / reverse, hold right mouse to aim, left mouse shoots, Q is the handbrake. F again to get out.
+---
 
-A controller works as well (Xbox-type; PlayStation controllers through DS4Windows' Xbox emulation).
+## Changelog
 
-## Advanced switches
+- **v0.5.5:** Guarded pressure uploads with `pressure_budget_ok` to prevent 8.5 GB VRAM overflow on 8 GB GPUs; added `Nextena_Launcher.ps1` & `Nextena_Manager.ps1` with uncapped (`0`) texture mode, fast eviction/pre-upload tuning, and fixed `UpscaleQuality`/`FrameGen`/`RayTracing` forwarding.
+- **v0.5.4:** Admitted `Texture2DArray <= 8 MiB` under VRAM pressure to prevent black asphalt/road surfaces.
+- **v0.5.3:** Widened reduced & non-2D vehicle/decal pressure budgets to eliminate black car patches.
+- **v0.5.2:** 4x faster `REDUCED_UPGRADES` mip restoration + safe 16 GB RAM cap for `VICTORY_TEXTURE_STORE`.
+- **v0.5.1:** 2-Tier card-buffer VRAM reservation (top 35% reserved for `>= 1 MiB` shader-written buffers).
+- **v0.5.0:** DirectStorage read coalescing (`VICTORY_DSTORAGE_COALESCE`) + zero-black low-mip texture policy (`VICTORY_PRESSURE_LEVELS`).
+- **v0.4.6:** Unlocked reusable free texture pool room, surgical `BufferSweep` remap watch, and journal-stamped remapped pages.
+- **v0.4.5:** Fixed Logitech F310 resting-trigger drift and respawn remap/descriptor/WC buffer corruption.
+- **v0.4.4:** Added `VICTORY_LT_DEADZONE`, `VICTORY_PAD_PRIORITY`, 12 ms sweep cap, `VICTORY_VRAM_MARGIN_MB`, `is_screen_art` UI/map full-res protection, and 4-tier terrain/map DirectStorage priority.
+- **v0.4.3:** Added configurable `VICTORY_POOL_BLOCK_MB` (16/32/64 MiB) and `VICTORY_CARD_BUFFERS_FIRST`.
+- **v0.4.2:** Ported `bymsec` ambient floor + HDR clamp + shared command allocator pool (`-2..3 GB` shared RAM).
+- **v0.4.1:** Ported Foxhound per-pipeline completion (`effe3e3`) and in-place `join_ranges` (`c4a74c1`).
+- **v0.4.0:** Ported `VICTORY_SSD_OVERLAY` + `VICTORY_DSTORAGE_SMART_HDD` elevator; fixed AMD `HostList::close` `E_FAIL` OOM crash and added `upload_buffer` OOM retry.
 
-The launcher's **Advanced switches** box takes `KEY=value` pairs separated by `;` (example: `VICTORY_MOUSE_SENS=3;VICTORY_HELPER_PRIORITY=0`). They override what the launcher sets. Useful ones:
-
-| Switch | What it does |
-|---|---|
-| `VICTORY_MOUSE_SENS=2` | Mouse look speed (2 is the default) |
-| `VICTORY_CAR_AIM=RB`, `VICTORY_CAR_FIRE=RT` | Buttons the mouse uses to aim and fire in a vehicle (LB, RB, LT, RT, A, B, X, Y) |
-| `VICTORY_HELPER_PRIORITY=0` | Lower priority for the emulator's helper threads (may help audio stutter on 6-8 core CPUs) |
-| `VICTORY_CARD_WINDOW_IDLE_MS=30000` | How long unused GPU copies of game memory are kept (lower: less VRAM) |
-| `VICTORY_TEXTURE_KEEP_PERCENT=70` | Keep fewer textures in VRAM (40-95) |
-| `VICTORY_TEXTURE_MAX=512` | Texture size cap (512 or 1024) |
-| `VICTORY_FIDELITYFX_FRAMEGEN=0` / `1` / `4` | Frame generation off / FSR 3 / FSR 4 |
-| `VICTORY_FSR_VERSION=3` | FSR 3 instead of FSR 4 |
-
-## Troubleshooting
-
-- **Black screen or crash at start:** update the AMD driver and install the Visual C++ 2015-2022 x64 runtime. Check the newest `logs\run-*.log`.
-- **Stutter in new areas:** run **Warm Shaders** again. If visuals are broken after an update, use **Fix Shaders** and then **Warm Shaders**.
-- **Out of memory / exits mid-game:** set Console profile to Series S and Quality to Low, and make sure the pagefile is on an SSD and system managed.
-- **Textures load late or look wrong:** lower Quality one step; close other GPU-heavy apps.
-- **PlayStation controller does nothing:** only Xbox-type (XInput) controllers are read. Use DS4Windows with its Xbox controller emulation.
-- **Reporting a bug:** attach the `run-*.log` and `settings-*.txt` from the same launch (Logs button).
+---
 
 ## Credits
 
-Built on [Marvisak/VIctory](https://github.com/Marvisak/VIctory) and the community forks [RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN), hazza, LibsMQG/hle-d3d12-amd, VIctory-RX7600 and OP-lite. See [THIRD-PARTY.md](THIRD-PARTY.md).
+Built on **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** and **[eikkapine/victory-amd](https://github.com/eikkapine/victory-amd)**, incorporating community improvements and ideas from **Foxhound**, **bymsec**, **RAZDA4A-XEN**, **VIctory-NVIDIA**, **VIctory-vitesse**, **hazza**, **LibsMQG/hle-d3d12-amd**, **VIctory-RX7600**, and **OP-lite**. See [THIRD-PARTY.md](THIRD-PARTY.md) where bundled.
 
 ## License
 
-GPL-3.0, see [LICENSE](LICENSE). Bundled third-party binaries keep their own licenses (see [THIRD-PARTY.md](THIRD-PARTY.md)). Not affiliated with or endorsed by Microsoft or AMD.
+Licensed under **GNU GPL-3.0** — see [LICENSE](LICENSE). Not affiliated with or endorsed by Microsoft or AMD.

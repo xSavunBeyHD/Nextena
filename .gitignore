@@ -16,6 +16,10 @@
 
 # Local configuration (contains paths to YOUR files)
 /victory.toml
+victory.ini
+victory.ini.bak
+/logs/
+/texstore/
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
