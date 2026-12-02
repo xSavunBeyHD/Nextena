@@ -2258,6 +2258,36 @@ impl HostHeap {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).room(frame)
     }
 
+    /// Wakes up to `limit` placed textures that were created at a reduced mip
+    /// level (or had mip growth deferred) under VRAM pressure, marking their
+    /// descriptor slots due so `heap_textures` smoothly upgrades them back to
+    /// sharp mips once VRAM room returns.
+    pub(crate) fn texture_slots_upgrade_reduced(&self, frame: u64, limit: usize) -> usize {
+        if self.sampler || limit == 0 {
+            return 0;
+        }
+        let starts = crate::resource::take_reduced_upgrades(limit);
+        if starts.is_empty() {
+            return 0;
+        }
+        let slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
+        };
+        if slots.is_empty() {
+            return 0;
+        }
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut woken = 0usize;
+        for slot in slots {
+            if !self.tabled_lately(slot, frame) {
+                textures.changed(slot, frame, frame);
+                woken += 1;
+            }
+        }
+        woken
+    }
+
     /// Bytes of title slot `index`'s memory that were mapped when it was
     /// last uploaded in part (0: not uploaded, or whole).
     pub(crate) fn texture_slot_mapped(&self, index: u32) -> u64 {
@@ -4060,10 +4090,12 @@ impl HostHeap {
                 // what popped.
                 if is_texture_view(&old) {
                     let eligible = kin.kept(keep_shown());
-                    // Never drop an already-resident Same/Moved/Sized texture to NULL
-                    // (pitch-black) on a transient `!room_lately()` dip — keeping the
-                    // existing GPU texture costs zero extra VRAM.
-                    let room_ok = matches!(kin, Kin::Moved | Kin::Sized) || crate::resource::room_lately();
+                    // Never drop an already-resident texture to NULL (pitch-black)
+                    // when VRAM is pressured if reduced low-mip uploads (`pressure_levels > 0`)
+                    // will service the slot, or for Same/Moved/Sized transitions.
+                    let room_ok = matches!(kin, Kin::Moved | Kin::Sized)
+                        || crate::resource::pressure_levels() > 0
+                        || crate::resource::room_lately();
                     let kept = room_ok && eligible;
                     if !room_ok && eligible {
                         TEX_HEALTH[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4099,7 +4131,8 @@ impl HostHeap {
                     let k = kin(&old, &view);
                     match k {
                         Kin::Same | Kin::Moved | Kin::Sized => k.kept(keep_shown()),
-                        _ => crate::resource::room_lately() && k.kept(keep_shown()),
+                        _ => (crate::resource::pressure_levels() > 0 || crate::resource::room_lately())
+                            && k.kept(keep_shown()),
                     }
                 });
                 if shown == 0 || !kept {

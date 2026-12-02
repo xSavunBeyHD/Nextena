@@ -3164,9 +3164,11 @@ impl State {
         }
         let mut refused = 0;
         // Room again: the slots held back while the card was full are due
-        // now (`full_card_pass`).
+        // now (`full_card_pass`), and reduced-mip textures are woken smoothly
+        // (up to 32 per pass) to upgrade back to full sharpness.
         if room {
             host.texture_slots_room(frame);
+            host.texture_slots_upgrade_reduced(frame, 32);
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
@@ -3423,9 +3425,25 @@ impl State {
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                // If the placed texture ALREADY has a live host copy on the GPU
+                // (e.g. uploaded via another descriptor slot or an earlier mip
+                // view), binding this slot to it costs ZERO extra VRAM because
+                // `resource::want_level` defers mip growth while `!LAST_ROOM`.
+                // Without this, millions of slots referencing already-resident
+                // textures got refused as `refused_no_room` and stayed black!
+                let already_resident = !has_its_texture && {
+                    match heap.handle(index).and_then(crate::descriptor::view) {
+                        Some(View::Placed(false, resource, desc)) if resource[0] != 1 => {
+                            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                            crate::resource::texture_at(address, &resource)
+                                .is_some_and(|t| crate::resource::made_copy(t).is_some())
+                        }
+                        _ => false,
+                    }
+                };
                 // Or takes the place of what the slot shows, no bigger
                 // (`HostHeap::texture_slot_swaps`), 32 MiB a frame at most.
-                let swaps = !has_its_texture && swap_when_full() && {
+                let swaps = !has_its_texture && !already_resident && swap_when_full() && {
                     static SWAPPED: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
                     let bytes = there.map_or(0, |b| b as u64).max(1);
                     let mut s = SWAPPED.lock().unwrap_or_else(|e| e.into_inner());
@@ -3443,7 +3461,7 @@ impl State {
                 // black until the card has room (`VICTORY_PRESSURE_LEVELS`;
                 // `resource::want_level` gives the levels back). 48 MiB of
                 // such copies a frame at most. (VIctory-NVIDIA 873d00c.)
-                let reduced = !has_its_texture && !swaps && {
+                let reduced = !has_its_texture && !already_resident && !swaps && {
                     const TEXTURE_2D_VIEW: u32 = 4;
                     let levels = crate::resource::pressure_levels();
                     match heap.handle(index).and_then(crate::descriptor::view) {
@@ -3469,10 +3487,37 @@ impl State {
                         _ => false,
                     }
                 };
+                // Guaranteed small non-2D pass (Texture2DArray, TextureCube,
+                // Texture3D <= 256 KiB, capped at 6 MiB/frame) so reflection
+                // probes, small decal arrays, and LUTs never go pitch-black
+                // under VRAM pressure either.
+                let small_non2d = !has_its_texture && !already_resident && !swaps && !reduced && {
+                    const SMALL_MAX: u64 = 256 << 10;
+                    const SMALL_BUDGET: u64 = 6 << 20;
+                    let levels = crate::resource::pressure_levels();
+                    match heap.handle(index).and_then(crate::descriptor::view) {
+                        Some(View::Placed(false, resource, _))
+                            if levels > 0 && resource[0] != 1 && there.is_some_and(|b| (b as u64) <= SMALL_MAX) =>
+                        {
+                            static SMALL: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
+                            let bytes = there.map_or(0, |b| b as u64).max(1);
+                            let mut s = SMALL.lock().unwrap_or_else(|e| e.into_inner());
+                            if s.0 != frame {
+                                *s = (frame, 0);
+                            }
+                            let ok = s.1 + bytes <= SMALL_BUDGET;
+                            if ok {
+                                s.1 += bytes;
+                            }
+                            ok
+                        }
+                        _ => false,
+                    }
+                };
                 // Always allow small UI / Pause Map / HUD screen-art textures
                 // through even when VRAM is temporarily full (capped at 8 MiB/frame)
                 // so menus and the pause map never get stuck on a blank blurry screen.
-                let screen_art = !has_its_texture && !swaps && !reduced && {
+                let screen_art = !has_its_texture && !already_resident && !swaps && !reduced && !small_non2d && {
                     match heap.handle(index).and_then(crate::descriptor::view) {
                         Some(View::Placed(false, resource, _))
                             if resource[0] != 1 && crate::resource::is_screen_art_raw(&resource) =>
@@ -3492,7 +3537,7 @@ impl State {
                         _ => false,
                     }
                 };
-                if !has_its_texture && !swaps && !reduced && !screen_art {
+                if !has_its_texture && !already_resident && !swaps && !reduced && !small_non2d && !screen_art {
                     refused += 1;
                     crate::descriptor::host::TEX_HEALTH[4].fetch_add(1, Ordering::Relaxed);
                     if full_card_pass() {

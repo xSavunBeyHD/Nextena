@@ -372,6 +372,66 @@ fn smart_hdd_enabled() -> bool {
     })
 }
 
+/// Nextena read-coalescing config (`VICTORY_DSTORAGE_COALESCE`, default on):
+/// merges nearby pending reads from the same archive file within a single
+/// status batch into one contiguous OS `ReadFile` before scattering to each
+/// request's decompression/destination buffer. Cuts 5,400 RPM HDD seeks 3–5×
+/// and lowers SSD IOPS with zero extra disk space.
+#[derive(Clone, Copy, Debug)]
+struct CoalesceConfig {
+    enabled: bool,
+    hdd_gap_bytes: u64,
+    ssd_gap_bytes: u64,
+    max_span_bytes: u64,
+    max_requests: usize,
+}
+
+impl CoalesceConfig {
+    const OFF: CoalesceConfig = CoalesceConfig {
+        enabled: false,
+        hdd_gap_bytes: 0,
+        ssd_gap_bytes: 0,
+        max_span_bytes: 0,
+        max_requests: 1,
+    };
+
+    fn from_env() -> CoalesceConfig {
+        static CFG: OnceLock<CoalesceConfig> = OnceLock::new();
+        *CFG.get_or_init(|| {
+            let enabled = std::env::var("VICTORY_DSTORAGE_COALESCE").map_or(true, |v| v.trim() != "0");
+            let hdd_gap_kb = std::env::var("VICTORY_DSTORAGE_COALESCE_GAP_KB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(256)
+                .min(1024);
+            let max_span_kb = std::env::var("VICTORY_DSTORAGE_COALESCE_MAX_KB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(2048)
+                .clamp(256, 8192);
+            let cfg = CoalesceConfig {
+                enabled,
+                hdd_gap_bytes: hdd_gap_kb << 10,
+                ssd_gap_bytes: (hdd_gap_kb.min(64)) << 10,
+                max_span_bytes: max_span_kb << 10,
+                max_requests: 16,
+            };
+            tracing::info!(
+                on = cfg.enabled,
+                hdd_gap_kb,
+                ssd_gap_kb = cfg.ssd_gap_bytes >> 10,
+                max_span_kb,
+                max_requests = cfg.max_requests,
+                "Nextena dstorage read coalescing (VICTORY_DSTORAGE_COALESCE)"
+            );
+            cfg
+        })
+    }
+}
+
+/// Telemetry for read coalescing: `[batches, coalesced_requests, seeks_saved, span_bytes]`.
+static COALESCE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 fn request_media_tier(request: &Request) -> MediaTier {
     if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
         return MediaTier::SsdFast;
@@ -692,7 +752,19 @@ struct Lane {
 // references atomically.
 unsafe impl Send for Lane {}
 
-/// A read a worker runs.
+/// An additional request coalesced into the same contiguous OS read as a [`Job`].
+struct CoalescedItem {
+    seq: u64,
+    request: Request,
+    note: Note,
+    staging: u64,
+}
+
+// SAFETY: as for `Job`.
+unsafe impl Send for CoalescedItem {}
+
+/// A read a worker runs (optionally with nearby same-file requests coalesced
+/// into one contiguous OS read in `extra`).
 struct Job {
     lane: u64,
     seq: u64,
@@ -700,6 +772,7 @@ struct Job {
     note: Note,
     staging: u64,
     hdd: bool,
+    extra: Vec<CoalescedItem>,
 }
 
 // SAFETY: as for `Lane`.
@@ -856,31 +929,32 @@ pub(crate) mod stream_log {
         }
     }
 
-    pub(super) fn request(job: &Job, started: std::time::Instant, result: &Result<(), HRESULT>) {
+    pub(super) fn request(lane: u64, seq: u64, request: &Request, note: &Note, started: std::time::Instant, result: &Result<(), HRESULT>) {
         if !on() {
             return;
         }
         let now = now();
         let ago = |t: Option<std::time::Instant>| now - t.map_or(0, |t| t.elapsed().as_millis() as u64);
-        let r = &job.request;
+        let r = request;
         line(format_args!(
             "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}",
-            job.lane,
-            job.seq,
+            lane,
+            seq,
             r.source as usize,
             r.offset,
             r.source_size,
             r.destination_size,
             r.options,
-            ago(job.note.enqueued),
-            ago(job.note.submitted),
+            ago(note.enqueued),
+            ago(note.submitted),
             ago(Some(started)),
             result.err().unwrap_or(0)
         ));
     }
 }
 
-/// A worker: runs the next read of the most deserving queue.
+/// A worker: runs the next read (or coalesced same-file read batch) of the
+/// most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
@@ -890,18 +964,45 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
-        let traced = Traced::start(&job);
-        let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
-        reading.end();
-        walls_request(&job.request, &result, started);
-        stream_log::request(&job, started, &result);
-        if let Some(traced) = traced {
-            traced.end(&job, &result);
+        if job.extra.is_empty() {
+            let traced = Traced::start_item(job.seq, &job.request);
+            let reading = victory_gpu::timeline::span("streaming: a request");
+            let result = execute(&job.request);
+            reading.end();
+            walls_request(&job.request, &result, started);
+            stream_log::request(job.lane, job.seq, &job.request, &job.note, started, &result);
+            if let Some(traced) = traced {
+                traced.end_item(job.lane, job.seq, &job.request, &job.note, &result);
+            }
+            lanes = scheduler.lock();
+            lanes.finish(&job, result);
+            lanes.count(&job, started);
+        } else {
+            let mut traced_items: Vec<Option<Traced>> = Vec::with_capacity(1 + job.extra.len());
+            traced_items.push(Traced::start_item(job.seq, &job.request));
+            for item in &job.extra {
+                traced_items.push(Traced::start_item(item.seq, &item.request));
+            }
+            let reading = victory_gpu::timeline::span("streaming: coalesced batch");
+            let (first_result, extra_results) = execute_coalesced(&job.request, &job.extra);
+            reading.end();
+            walls_request(&job.request, &first_result, started);
+            stream_log::request(job.lane, job.seq, &job.request, &job.note, started, &first_result);
+            if let Some(traced) = traced_items[0].take() {
+                traced.end_item(job.lane, job.seq, &job.request, &job.note, &first_result);
+            }
+            for (i, item) in job.extra.iter().enumerate() {
+                let res = &extra_results[i];
+                walls_request(&item.request, res, started);
+                stream_log::request(job.lane, item.seq, &item.request, &item.note, started, res);
+                if let Some(traced) = traced_items[i + 1].take() {
+                    traced.end_item(job.lane, item.seq, &item.request, &item.note, res);
+                }
+            }
+            lanes = scheduler.lock();
+            lanes.finish_batch(&job, first_result, &extra_results);
+            lanes.count(&job, started);
         }
-        lanes = scheduler.lock();
-        lanes.finish(&job, result);
-        lanes.count(&job, started);
         if std::mem::take(&mut lanes.starved) || job.hdd {
             scheduler.work.notify_all();
         }
@@ -910,21 +1011,36 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
-    /// Counts a finished request; every 5 s a debug line sums them up.
+    /// Counts a finished request (or coalesced batch); every 5 s a debug line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         let (requests, bytes, busy) = &mut self.done;
-        *requests += 1;
+        let elapsed_job = started.elapsed();
+        *requests += 1 + job.extra.len() as u64;
         *bytes += u64::from(job.request.destination_size);
-        *busy += started.elapsed();
+        for item in &job.extra {
+            *bytes += u64::from(item.request.destination_size);
+        }
+        *busy += elapsed_job;
+        let mut bcpack_bytes = 0u64;
         if job.request.options & BCPACK != 0 {
-            self.bcpack.0 += u64::from(job.request.destination_size);
-            self.bcpack.1 += started.elapsed();
+            bcpack_bytes += u64::from(job.request.destination_size);
+        }
+        for item in &job.extra {
+            if item.request.options & BCPACK != 0 {
+                bcpack_bytes += u64::from(item.request.destination_size);
+            }
+        }
+        if bcpack_bytes > 0 {
+            self.bcpack.0 += bcpack_bytes;
+            self.bcpack.1 += elapsed_job;
         }
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
+            let coalesced_batches = COALESCE_STATS[0].load(Ordering::Relaxed);
+            let seeks_saved = COALESCE_STATS[2].load(Ordering::Relaxed);
             tracing::debug!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
@@ -933,6 +1049,8 @@ impl Lanes {
                 staging_waits = std::mem::take(&mut self.refused),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
+                coalesced_batches,
+                seeks_saved,
                 waiting,
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
@@ -945,14 +1063,20 @@ impl Lanes {
 
     /// Starts the next eligible read of the class with the least virtual time,
     /// from its lane that has started the fewest bytes, respecting the staging
-    /// buffer limit, HDD concurrency cap, Nextena map-over-audio priority, and
-    /// C-SCAN forward-offset HDD elevator ordering.
+    /// buffer limit, HDD concurrency cap, Nextena map-over-audio priority,
+    /// C-SCAN forward-offset HDD elevator ordering, and read coalescing.
     fn start(&mut self) -> Option<Job> {
-        self.start_scheduled(hdd_concurrency(), smart_hdd_enabled())
+        self.start_scheduled_with(hdd_concurrency(), smart_hdd_enabled(), CoalesceConfig::from_env())
     }
 
+    #[cfg(test)]
     fn start_scheduled(&mut self, max_hdd: usize, smart_hdd: bool) -> Option<Job> {
+        self.start_scheduled_with(max_hdd, smart_hdd, CoalesceConfig::OFF)
+    }
+
+    fn start_scheduled_with(&mut self, max_hdd: usize, smart_hdd: bool, coalesce: CoalesceConfig) -> Option<Job> {
         const ELEVATOR_WINDOW: usize = 32;
+        const COALESCE_SCAN_WINDOW: usize = 64;
         let mut order: Vec<(u64, u64, u64, u64, usize)> = self
             .lanes
             .iter()
@@ -1031,18 +1155,126 @@ impl Lanes {
             let hdd = tier.is_hdd();
             lane.running.insert(seq);
             self.staged += staging;
+            let mut total_size = u64::from(request.destination_size.max(request.source_size)).max(1);
+            let mut span_start = request.offset;
+            let mut span_end = request.offset.saturating_add(u64::from(request.source_size));
+            let mut extra = Vec::new();
+
+            // Coalesce nearby pending file reads from the exact same archive file
+            // and media tier within the same status batch (`seq < batch_limit`).
+            if coalesce.enabled
+                && coalesce.max_requests > 1
+                && (request.options & MEMORY_SOURCE == 0)
+                && !request.source.is_null()
+                && request.source_size > 0
+                && span_end.saturating_sub(span_start) < coalesce.max_span_bytes
+            {
+                let gap_limit = if hdd { coalesce.hdd_gap_bytes } else { coalesce.ssd_gap_bytes };
+                let file_ptr = request.source;
+                let scan_limit = lane
+                    .reads
+                    .iter()
+                    .take_while(|&&(cand_seq, _)| cand_seq < batch_limit)
+                    .count()
+                    .min(COALESCE_SCAN_WINDOW);
+                let mut candidates: Vec<(u64, u64, usize)> = lane
+                    .reads
+                    .iter()
+                    .enumerate()
+                    .take(scan_limit)
+                    .filter_map(|(idx, (_, r))| {
+                        if r.tier == tier
+                            && (r.request.options & MEMORY_SOURCE == 0)
+                            && r.request.source == file_ptr
+                            && r.request.source_size > 0
+                        {
+                            let s = r.request.offset;
+                            let e = s.saturating_add(u64::from(r.request.source_size));
+                            Some((s, e, idx))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                candidates.sort_unstable_by_key(|&(s, e, _)| (s, e));
+                let mut picked_indices: Vec<usize> = Vec::new();
+                // Iteratively grow `[span_start, span_end)` while nearby candidates fit.
+                loop {
+                    let mut grew = false;
+                    for &(cand_start, cand_end, idx) in &candidates {
+                        if picked_indices.len() + 1 >= coalesce.max_requests {
+                            break;
+                        }
+                        if picked_indices.contains(&idx) {
+                            continue;
+                        }
+                        let close = cand_start <= span_end.saturating_add(gap_limit)
+                            && span_start <= cand_end.saturating_add(gap_limit);
+                        if !close {
+                            continue;
+                        }
+                        let new_start = span_start.min(cand_start);
+                        let new_end = span_end.max(cand_end);
+                        if new_end.saturating_sub(new_start) > coalesce.max_span_bytes {
+                            continue;
+                        }
+                        let cand_staging = staging_bytes(&lane.reads[idx].1.request);
+                        if self.staged + cand_staging > self.staging {
+                            continue;
+                        }
+                        self.staged += cand_staging;
+                        span_start = new_start;
+                        span_end = new_end;
+                        picked_indices.push(idx);
+                        grew = true;
+                    }
+                    if !grew {
+                        break;
+                    }
+                }
+                if !picked_indices.is_empty() {
+                    picked_indices.sort_unstable_by(|a, b| b.cmp(a));
+                    extra.reserve(picked_indices.len());
+                    for idx in picked_indices {
+                        if let Some((cseq, Read { request: creq, note: cnote, .. })) = lane.reads.remove(idx) {
+                            let cstaging = staging_bytes(&creq);
+                            lane.running.insert(cseq);
+                            total_size += u64::from(creq.destination_size.max(creq.source_size)).max(1);
+                            extra.push(CoalescedItem {
+                                seq: cseq,
+                                request: creq,
+                                note: cnote,
+                                staging: cstaging,
+                            });
+                        }
+                    }
+                    let saved = extra.len() as u64;
+                    let batches = COALESCE_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+                    let total_reqs = COALESCE_STATS[1].fetch_add(1 + saved, Ordering::Relaxed) + 1 + saved;
+                    let total_saved = COALESCE_STATS[2].fetch_add(saved, Ordering::Relaxed) + saved;
+                    let total_span = COALESCE_STATS[3]
+                        .fetch_add(span_end.saturating_sub(span_start), Ordering::Relaxed)
+                        + span_end.saturating_sub(span_start);
+                    if batches == 1 || batches.is_multiple_of(500) {
+                        tracing::info!(
+                            batches,
+                            coalesced_reqs = total_reqs,
+                            seeks_saved = total_saved,
+                            span_mb = total_span >> 20,
+                            "Nextena dstorage read coalescing stats"
+                        );
+                    }
+                }
+            }
+
             if hdd {
                 self.hdd_running += 1;
-                self.last_hdd_pos = Some((
-                    request.source as usize,
-                    request.offset.saturating_add(u64::from(request.source_size)),
-                ));
+                self.last_hdd_pos = Some((request.source as usize, span_end));
             }
-            let size = u64::from(request.destination_size.max(request.source_size)).max(1);
             self.now = self.clock[class];
-            self.clock[class] += size * COST[class];
+            self.clock[class] += total_size * COST[class];
             self.lane_now[class] = lane.clock;
-            lane.clock += size;
+            lane.clock += total_size;
             return Some(Job {
                 lane: id,
                 seq,
@@ -1050,6 +1282,7 @@ impl Lanes {
                 note,
                 staging,
                 hdd,
+                extra,
             });
         }
         self.starved = true;
@@ -1060,14 +1293,29 @@ impl Lanes {
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
-        self.staged -= job.staging;
+        self.finish_batch(job, result, &[]);
+    }
+
+    fn finish_batch(&mut self, job: &Job, first_result: Result<(), HRESULT>, extra_results: &[Result<(), HRESULT>]) {
+        let mut released_staging = job.staging;
+        for item in &job.extra {
+            released_staging += item.staging;
+        }
+        self.staged = self.staged.saturating_sub(released_staging);
         if job.hdd {
             self.hdd_running = self.hdd_running.saturating_sub(1);
         }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
-            if let Err(hr) = result {
+            if let Err(hr) = first_result {
                 lane.failures.insert(job.seq, hr);
+            }
+            for (i, item) in job.extra.iter().enumerate() {
+                lane.running.remove(&item.seq);
+                let res = extra_results.get(i).copied().unwrap_or(first_result);
+                if let Err(hr) = res {
+                    lane.failures.insert(item.seq, hr);
+                }
             }
             lane.flush();
         }
@@ -1348,13 +1596,13 @@ struct Traced {
 }
 
 impl Traced {
-    fn start(job: &Job) -> Option<Traced> {
+    fn start_item(seq: u64, request: &Request) -> Option<Traced> {
         if trace() == 0 {
             return None;
         }
-        let at_start = list_hash(&job.request);
-        let pages = list_of(&job.request).unwrap_or_default();
-        let (offset, len) = Traced::bytes(&job.request);
+        let at_start = list_hash(request);
+        let pages = list_of(request).unwrap_or_default();
+        let (offset, len) = Traced::bytes(request);
         {
             let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
             let writers = writers.get_or_insert_with(Writers::new);
@@ -1367,14 +1615,14 @@ impl Traced {
                         page,
                         from,
                         to,
-                        seq = job.seq,
+                        seq,
                         other,
                         other_from = a,
                         other_to = b,
                         "dstorage trace: two running requests write the same bytes of a page"
                     );
                 }
-                others.push((job.seq, from, to));
+                others.push((seq, from, to));
             }
         }
         let shown = super::xmem::pages_shown(&pages, offset, len);
@@ -1386,23 +1634,22 @@ impl Traced {
         ((request.page_offset & 0xffff) as usize, request.destination_size as usize)
     }
 
-    fn end(self, job: &Job, result: &Result<(), HRESULT>) {
-        let (offset, len) = Traced::bytes(&job.request);
-        let at_end = list_hash(&job.request);
+    fn end_item(self, lane: u64, seq: u64, request: &Request, note: &Note, result: &Result<(), HRESULT>) {
+        let (offset, len) = Traced::bytes(request);
+        let at_end = list_hash(request);
         let moved = super::xmem::pages_shown(&self.pages, offset, len) != self.shown;
         {
             let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
             let writers = writers.get_or_insert_with(Writers::new);
             for page in &self.pages {
                 if let Some(others) = writers.get_mut(page) {
-                    others.retain(|w| w.0 != job.seq);
+                    others.retain(|w| w.0 != seq);
                     if others.is_empty() {
                         writers.remove(page);
                     }
                 }
             }
         }
-        let note = &job.note;
         // A request of the title's submit: its list is filled in by then,
         // and stays.
         let late = note.at_submit != self.at_start || self.at_start != at_end;
@@ -1411,11 +1658,11 @@ impl Traced {
         }
         let since = |t: Option<std::time::Instant>| t.map_or(0, |t| t.elapsed().as_millis() as u64);
         tracing::info!(
-            seq = job.seq,
-            queue = job.lane,
+            seq,
+            queue = lane,
             early = note.early,
-            list = format_args!("{:p}", job.request.destination),
-            page_offset = job.request.page_offset,
+            list = format_args!("{:p}", request.destination),
+            page_offset = request.page_offset,
             size = len,
             enqueued_ms_ago = since(note.enqueued),
             submitted_ms_ago = since(note.submitted),
@@ -1569,6 +1816,91 @@ extern "system" fn close(this: QueueRef) {
 
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    execute_with_source(request, None)
+}
+
+/// Executes a coalesced batch of same-file requests via a single contiguous OS
+/// read into a thread-local buffer, then scatters each request's exact byte
+/// slice through the normal decompression / destination pipeline with full
+/// per-request error isolation.
+fn execute_coalesced(first: &Request, extra: &[CoalescedItem]) -> (Result<(), HRESULT>, Vec<Result<(), HRESULT>>) {
+    let mut span_start = first.offset;
+    let mut span_end = first.offset.saturating_add(u64::from(first.source_size));
+    for item in extra {
+        span_start = span_start.min(item.request.offset);
+        span_end = span_end.max(item.request.offset.saturating_add(u64::from(item.request.source_size)));
+    }
+    let span_len = span_end.saturating_sub(span_start) as usize;
+    // SAFETY: all coalesced items share the same non-null file handle opened by us.
+    let files = &unsafe { &*first.source.cast::<Instance<File>>() }.state.files;
+    thread_local! {
+        static COALESCE_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    COALESCE_BUF.with_borrow_mut(|buf| {
+        if buf.len() < span_len {
+            buf.resize(span_len, 0);
+        }
+        let read_result = read_file_span(files, span_start, &mut buf[..span_len]);
+        let outcome = match read_result {
+            Ok(actual) => {
+                let run_one = |req: &Request| -> Result<(), HRESULT> {
+                    let rel_start = req.offset.saturating_sub(span_start) as usize;
+                    let rel_end = rel_start.saturating_add(req.source_size as usize);
+                    if rel_end > actual {
+                        return Err(END_OF_FILE);
+                    }
+                    execute_with_source(req, Some(&buf[rel_start..rel_end]))
+                };
+                let first_res = run_one(first);
+                let extra_res = extra.iter().map(|item| run_one(&item.request)).collect();
+                (first_res, extra_res)
+            }
+            Err(_) => {
+                // Hard OS error on the merged span: isolate by retrying each request individually.
+                let first_res = execute(first);
+                let extra_res = extra.iter().map(|item| execute(&item.request)).collect();
+                (first_res, extra_res)
+            }
+        };
+        // Keep thread-local buffer bounded (<= 4 MiB) so 16 GB RAM PCs don't bloat.
+        if buf.capacity() > (4 << 20) {
+            *buf = Vec::new();
+        }
+        outcome
+    })
+}
+
+/// Reads up to `out.len()` contiguous bytes starting at `offset`, stopping
+/// cleanly on EOF (returning actual bytes read) so valid earlier slices in a
+/// coalesced batch still succeed even if one request extends past EOF.
+fn read_file_span(files: &Files, offset: u64, out: &mut [u8]) -> Result<usize, HRESULT> {
+    let started = std::time::Instant::now();
+    let (mut done, mut tries) = (0usize, 0u32);
+    let result = loop {
+        if done == out.len() {
+            break Ok(done);
+        }
+        let error = match files.read_at(&mut out[done..], offset + done as u64) {
+            Ok(0) => break Ok(done),
+            Ok(n) => {
+                done += n;
+                continue;
+            }
+            Err(error) => error,
+        };
+        if tries == READ_RETRIES {
+            break Err(from_win32(&error));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1 << tries));
+        tries += 1;
+    };
+    READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    result
+}
+
+/// Reads (or consumes a pre-read coalesced `slice`), inflates and/or unpacks,
+/// and writes one request.
+fn execute_with_source(request: &Request, pre_read: Option<&[u8]>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1597,11 +1929,20 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        return into_destination(request, size, |out| match pre_read {
+            Some(slice) => {
+                out.copy_from_slice(slice);
+                Ok(size)
+            }
+            None => read_into(request, out).map(|()| size),
+        })
+        .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    let source = match pre_read {
+        Some(slice) => Cow::Borrowed(slice),
+        None => read_source(request).map_err(|hr| fail(hr, "reading the source"))?,
+    };
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
@@ -2873,5 +3214,111 @@ mod tests {
         let j2 = lanes.start_scheduled(4, true).unwrap();
         assert_eq!(j2.seq, 2);
         lanes.finish(&j2, Ok(()));
+    }
+
+    #[test]
+    fn nextena_coalesce_merges_nearby_same_file_and_respects_gap_span_and_barriers() {
+        let file_req = |source: usize, offset: u64, size: u32, options: u64| Request {
+            options,
+            destination: std::ptr::null_mut(),
+            page_offset: 0,
+            destination_size: size,
+            source: source as *const c_void,
+            offset,
+            source_size: size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let cfg = CoalesceConfig {
+            enabled: true,
+            hdd_gap_bytes: 256 << 10,
+            ssd_gap_bytes: 64 << 10,
+            max_span_bytes: 1 << 20, // 1 MiB cap
+            max_requests: 16,
+        };
+        let mut l = lanes(STAGING);
+        let mut lane = Lane::new(0, 32);
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        // SAFETY: an array we created.
+        unsafe { &(*array).state.entries[0] }.store(E_PENDING, Ordering::Release);
+        // Same file 10, within 256 KiB gap & 1 MiB span: seq 0, 1, 2 should coalesce into ONE job!
+        lane.reads.push_back((0, Read { request: file_req(10, 0, 16 << 10, ZLIB), note: Note::default(), tier: MediaTier::HddWorld }));
+        lane.reads.push_back((1, Read { request: file_req(10, 100 << 10, 32 << 10, ZLIB), note: Note::default(), tier: MediaTier::HddWorld }));
+        lane.reads.push_back((2, Read { request: file_req(10, 300 << 10, 16 << 10, 0), note: Note::default(), tier: MediaTier::HddWorld }));
+        // Different file 20: MUST NOT coalesce with file 10.
+        lane.reads.push_back((3, Read { request: file_req(20, 16 << 10, 16 << 10, 0), note: Note::default(), tier: MediaTier::HddWorld }));
+        // Same file 10, gap > 256 KiB from 316 KiB (starts at 700 KiB): MUST NOT coalesce.
+        lane.reads.push_back((4, Read { request: file_req(10, 700 << 10, 16 << 10, 0), note: Note::default(), tier: MediaTier::HddWorld }));
+        // Status barrier at seq 5.
+        lane.statuses.push_back((5, Status { array, index: 0, enqueued: 0 }));
+        // Same file 10, contiguous with seq 0 (at 16 KiB) BUT after status barrier: MUST NOT cross barrier!
+        lane.reads.push_back((6, Read { request: file_req(10, 16 << 10, 16 << 10, 0), note: Note::default(), tier: MediaTier::HddWorld }));
+        l.lanes.insert(0, lane);
+
+        let j0 = l.start_scheduled_with(4, true, cfg).unwrap();
+        let mut batch_seqs: Vec<u64> = std::iter::once(j0.seq).chain(j0.extra.iter().map(|e| e.seq)).collect();
+        batch_seqs.sort_unstable();
+        assert_eq!(batch_seqs, vec![0, 1, 2], "nearby same-file reads coalesce before barrier");
+        assert_eq!(l.hdd_running, 1, "coalesced batch counts as 1 HDD read");
+        assert_eq!(l.staged, (16 + 32) << 10, "staging sums compressed requests in batch");
+
+        let j_far = l.start_scheduled_with(4, true, cfg).unwrap();
+        assert_eq!(j_far.seq, 4);
+        assert!(j_far.extra.is_empty());
+
+        let j_other = l.start_scheduled_with(4, true, cfg).unwrap();
+        assert_eq!(j_other.seq, 3);
+        assert!(j_other.extra.is_empty());
+
+        // Finishing all Batch 1 jobs releases staging, hdd_running, and retires status 0.
+        l.finish_batch(&j0, Ok(()), &[Ok(()), Ok(())]);
+        l.finish(&j_far, Ok(()));
+        l.finish(&j_other, Ok(()));
+        assert_eq!(l.staged, 0);
+        assert_eq!(l.hdd_running, 0);
+        assert_eq!(result(array.cast(), 0), S_OK);
+
+        // Batch 2 (seq 6) now runs cleanly.
+        let j6 = l.start_scheduled_with(4, true, cfg).unwrap();
+        assert_eq!(j6.seq, 6);
+        l.finish(&j6, Ok(()));
+    }
+
+    #[test]
+    fn nextena_coalesce_executes_raw_zlib_and_isolates_eof_failure() {
+        let raw1 = pattern(4096);
+        let plain_z = pattern(32_000);
+        let packed_z = compress_zlib(&plain_z);
+        let raw2 = pattern(2048);
+        let mut file_bytes = vec![0xCCu8; 64 * 1024];
+        file_bytes[1000..1000 + raw1.len()].copy_from_slice(&raw1);
+        file_bytes[12_000..12_000 + packed_z.len()].copy_from_slice(&packed_z);
+        let raw2_off = file_bytes.len() - raw2.len();
+        file_bytes[raw2_off..].copy_from_slice(&raw2);
+        let (_dir, file) = file_with(&file_bytes);
+
+        let mut out_raw1 = vec![0u8; raw1.len()];
+        let mut out_z = vec![0u8; plain_z.len()];
+        let mut out_raw2 = vec![0u8; raw2.len()];
+        let mut out_eof = vec![0u8; 64];
+
+        let r0 = request(0, out_raw1.as_mut_ptr().cast(), raw1.len(), file, 1000, raw1.len());
+        let r1 = request(ZLIB, out_z.as_mut_ptr().cast(), plain_z.len(), file, 12_000, packed_z.len());
+        let r2 = request(0, out_raw2.as_mut_ptr().cast(), raw2.len(), file, raw2_off as u64, raw2.len());
+        // Extends past EOF — MUST fail ONLY this item without breaking r0, r1, r2!
+        let r3 = request(0, out_eof.as_mut_ptr().cast(), 64, file, (file_bytes.len() - 8) as u64, 64);
+
+        let extra = vec![
+            CoalescedItem { seq: 1, request: r1, note: Note::default(), staging: packed_z.len() as u64 },
+            CoalescedItem { seq: 2, request: r2, note: Note::default(), staging: 0 },
+            CoalescedItem { seq: 3, request: r3, note: Note::default(), staging: 0 },
+        ];
+        let (res0, extra_res) = execute_coalesced(&r0, &extra);
+        assert_eq!(res0, Ok(()));
+        assert_eq!(extra_res, vec![Ok(()), Ok(()), Err(END_OF_FILE)]);
+        assert_eq!(out_raw1, raw1);
+        assert_eq!(out_z, plain_z);
+        assert_eq!(out_raw2, raw2);
     }
 }

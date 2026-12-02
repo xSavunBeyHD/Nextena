@@ -1522,6 +1522,47 @@ fn stored_levels(r: &Resource, first: u32) -> Option<(u32, std::sync::Arc<Vec<u8
 #[cfg(windows)]
 pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Whether `want_level` should defer replacing an existing smaller host copy
+/// (`host_base > wanted_base`) while the card has no room (`!last_room`),
+/// keeping the resident low-mip copy on screen instead of dropping it to black.
+#[cfg(any(windows, test))]
+fn should_defer_mip_growth(host_base: u32, wanted_base: u32, last_room: bool) -> bool {
+    host_base > 0 && host_base > wanted_base && !last_room
+}
+
+/// Bounded queue of placed-texture start addresses that were created at a
+/// reduced mip level (or had mip growth deferred) under VRAM pressure, so
+/// `heap_textures` can smoothly upgrade them back to full sharpness once VRAM
+/// room returns.
+#[cfg(any(windows, test))]
+static REDUCED_UPGRADES: std::sync::Mutex<std::collections::VecDeque<u64>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+#[cfg(any(windows, test))]
+const MAX_REDUCED_UPGRADES: usize = 4096;
+
+#[cfg(any(windows, test))]
+pub(crate) fn note_reduced_upgrade(address: u64) {
+    if address == 0 {
+        return;
+    }
+    let mut q = REDUCED_UPGRADES.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= MAX_REDUCED_UPGRADES {
+        q.pop_front();
+    }
+    q.push_back(address);
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn take_reduced_upgrades(limit: usize) -> Vec<u64> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut q = REDUCED_UPGRADES.lock().unwrap_or_else(|e| e.into_inner());
+    let n = q.len().min(limit);
+    q.drain(..n).collect()
+}
+
 /// A view of the placed texture `this` that starts at level `first` is made
 /// or brought up to date: a host copy without that level is replaced by one
 /// with it (made and filled at the next use; the slots that show the old
@@ -1544,17 +1585,25 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    let wanted_base = base_level(&r.desc, first);
+    if host.base == 0 || host.base <= wanted_base {
         return;
     }
-    // A copy made without its largest levels for want of room
-    // ([`reduce_levels`]) gets them back only once the card has room: until
-    // then it stays blurry rather than going back to waiting (black).
-    if r.host.reduced.load(Relaxed) > 0 {
-        if !LAST_ROOM.load(Relaxed) {
-            REDUCED_COUNTS[2].fetch_add(1, Relaxed);
-            return;
+    // Never drop an existing resident smaller-mip host copy while the card has
+    // no room: whether it was created via `reduce_levels` or started at a higher
+    // mip via `held_only`, keep the resident low-mip copy alive (zero extra VRAM,
+    // zero black flash) and queue it for smooth upgrade once room returns.
+    let last_room = LAST_ROOM.load(Relaxed);
+    if should_defer_mip_growth(host.base, wanted_base, last_room) {
+        r.host.wanted.fetch_min(first, Relaxed);
+        if r.host.reduced.load(Relaxed) == 0 {
+            r.host.reduced.store(1, Relaxed);
         }
+        REDUCED_COUNTS[2].fetch_add(1, Relaxed);
+        note_reduced_upgrade(r.data() as u64);
+        return;
+    }
+    if r.host.reduced.load(Relaxed) > 0 {
         r.host.reduced.store(0, Relaxed);
         REDUCED_COUNTS[1].fetch_add(1, Relaxed);
     }
@@ -1930,6 +1979,7 @@ pub(crate) fn reduce_levels(address: u64, desc: &[u32; 14], levels: u32) {
     let Some(this) = texture_at(address, desc) else { return };
     resource(this).host.reduced.store(levels, std::sync::atomic::Ordering::Relaxed);
     REDUCED_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    note_reduced_upgrade(address);
 }
 
 #[cfg(windows)]
@@ -5124,5 +5174,41 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(twin_room(0));
         assert!(twin_room(65_535));
         assert!(!twin_room(65_536));
+    }
+
+    #[test]
+    fn mip_growth_defers_under_vram_pressure_and_resumes_with_room() {
+        // Already at full res (base == 0): never deferred.
+        assert!(!should_defer_mip_growth(0, 0, false));
+        // Asking for same or coarser mip: never deferred.
+        assert!(!should_defer_mip_growth(3, 3, false));
+        assert!(!should_defer_mip_growth(2, 4, false));
+        // Asking for sharper mip when card has NO room: MUST defer to keep resident low-mip alive.
+        assert!(should_defer_mip_growth(3, 0, false));
+        assert!(should_defer_mip_growth(2, 1, false));
+        // Asking for sharper mip when card HAS room: allowed to upgrade.
+        assert!(!should_defer_mip_growth(3, 0, true));
+    }
+
+    #[test]
+    fn reduced_upgrade_queue_is_bounded_and_drains_in_order() {
+        // Drain any leftover items from parallel tests.
+        let _ = take_reduced_upgrades(MAX_REDUCED_UPGRADES + 16);
+        note_reduced_upgrade(0); // ignored
+        note_reduced_upgrade(0x1000);
+        note_reduced_upgrade(0x2000);
+        note_reduced_upgrade(0x3000);
+        assert_eq!(take_reduced_upgrades(2), vec![0x1000, 0x2000]);
+        assert_eq!(take_reduced_upgrades(8), vec![0x3000]);
+        assert!(take_reduced_upgrades(8).is_empty());
+
+        // Pushing more than MAX_REDUCED_UPGRADES evicts oldest entries cleanly.
+        for i in 1..=(MAX_REDUCED_UPGRADES as u64 + 10) {
+            note_reduced_upgrade(i * 0x1000);
+        }
+        let all = take_reduced_upgrades(MAX_REDUCED_UPGRADES + 100);
+        assert_eq!(all.len(), MAX_REDUCED_UPGRADES);
+        assert_eq!(all[0], 11 * 0x1000);
+        assert_eq!(*all.last().unwrap(), (MAX_REDUCED_UPGRADES as u64 + 10) * 0x1000);
     }
 }
