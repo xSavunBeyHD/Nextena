@@ -1982,6 +1982,25 @@ pub(crate) fn reduce_levels(address: u64, desc: &[u32; 14], levels: u32) {
     note_reduced_upgrade(address);
 }
 
+/// Whether a `!room` pressure-fallback upload (`reduced` / `small_non2d`) of
+/// `bytes` is safe to admit without overflowing the adapter's DXGI VRAM budget:
+/// - Always allowed if reusable free texture-pool space (`pool_free >= bytes`)
+///   can absorb it at zero extra DXGI VRAM cost;
+/// - Otherwise allowed only while live DXGI `used + bytes < budget` (never
+///   grow brand-new 16 MiB D3D12 heaps once the card is already at/over 100%
+///   budget, which otherwise pushes 8 GB cards to 8.5+ GB and triples GPU time
+///   via PCIe paging).
+#[cfg(any(windows, test))]
+pub(crate) fn pressure_budget_ok(memory: Option<[u64; 4]>, pool_free: u64, bytes: u64) -> bool {
+    if pool_free >= bytes {
+        return true;
+    }
+    match memory {
+        Some([budget, used, ..]) if budget > 0 => used.saturating_add(bytes) < budget,
+        _ => true,
+    }
+}
+
 #[cfg(windows)]
 fn room_now(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -5210,5 +5229,18 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(all.len(), MAX_REDUCED_UPGRADES);
         assert_eq!(all[0], 11 * 0x1000);
         assert_eq!(*all.last().unwrap(), (MAX_REDUCED_UPGRADES as u64 + 10) * 0x1000);
+    }
+
+    #[test]
+    fn pressure_budget_allows_free_pool_holes_and_blocks_vram_overflow() {
+        const MIB: u64 = 1 << 20;
+        let over = Some([7000 * MIB, 7100 * MIB, 0, 0]);
+        let under = Some([7000 * MIB, 6500 * MIB, 0, 0]);
+        // Free pool hole covers the upload: allowed even when DXGI used > budget (0 new VRAM).
+        assert!(pressure_budget_ok(over, 16 * MIB, 4 * MIB));
+        // No free pool hole & DXGI used >= budget: blocked so VRAM never blows past 8 GB.
+        assert!(!pressure_budget_ok(over, 1 * MIB, 4 * MIB));
+        // No free pool hole & DXGI used < budget: allowed while still below budget.
+        assert!(pressure_budget_ok(under, 0, 4 * MIB));
     }
 }

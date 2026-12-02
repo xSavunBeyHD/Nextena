@@ -3459,9 +3459,9 @@ impl State {
                 // Or, a first upload, made without its largest level or two:
                 // a quarter or a sixteenth of the bytes, blurry instead of
                 // black until the card has room (`VICTORY_PRESSURE_LEVELS`;
-                // `resource::want_level` gives the levels back). 96 MiB of
-                // such copies a frame at most so vehicle/world/decal passes
-                // never stall into `refused_no_room`.
+                // `resource::want_level` gives the levels back). Guarded by
+                // `pressure_budget_ok` so it reuses free pool blocks or stays
+                // under the DXGI budget and never overflows 8 GB VRAM.
                 let reduced = !has_its_texture && !already_resident && !swaps && {
                     const TEXTURE_2D_VIEW: u32 = 4;
                     let levels = crate::resource::pressure_levels();
@@ -3471,12 +3471,14 @@ impl State {
                         {
                             static REDUCED: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
                             let bytes = (there.map_or(0, |b| b as u64) >> (2 * levels)).max(1);
+                            let pool_free = crate::pool::texture_room();
                             let mut s = REDUCED.lock().unwrap_or_else(|e| e.into_inner());
                             if s.0 != frame {
                                 *s = (frame, 0);
                             }
                             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                            let ok = s.1 + bytes <= 96 << 20
+                            let ok = s.1 + bytes <= 32 << 20
+                                && crate::resource::pressure_budget_ok(memory, pool_free, bytes)
                                 && crate::resource::texture_at(address, &resource)
                                     .is_some_and(|t| crate::resource::made_copy(t).is_none());
                             if ok {
@@ -3489,16 +3491,16 @@ impl State {
                     }
                 };
                 // Guaranteed non-2D & road/terrain array pass:
-                // - Any non-2D texture <= 1 MiB (probes, LUTs, vehicle decals)
+                // - Any non-2D texture <= 512 KiB (probes, LUTs, vehicle decals)
                 // - Any Texture2DArray (desc[1] == 5, road/asphalt/terrain splat
-                //   layers) <= 8 MiB
-                // capped at 24 MiB/frame so asphalt roads and terrain never stay
-                // pitch-black (`refused_no_room`) under VRAM pressure.
+                //   layers) <= 4 MiB
+                // capped at 8 MiB/frame and guarded by `pressure_budget_ok` so
+                // asphalt roads & vehicle decals load without overflowing VRAM.
                 let small_non2d = !has_its_texture && !already_resident && !swaps && !reduced && {
-                    const SMALL_MAX: u64 = 1 << 20;
-                    const ARRAY_MAX: u64 = 8 << 20;
+                    const SMALL_MAX: u64 = 512 << 10;
+                    const ARRAY_MAX: u64 = 4 << 20;
                     const TEXTURE_2D_ARRAY_VIEW: u32 = 5;
-                    const SMALL_BUDGET: u64 = 24 << 20;
+                    const SMALL_BUDGET: u64 = 8 << 20;
                     let levels = crate::resource::pressure_levels();
                     match heap.handle(index).and_then(crate::descriptor::view) {
                         Some(View::Placed(false, resource, desc))
@@ -3511,11 +3513,13 @@ impl State {
                         {
                             static SMALL: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
                             let bytes = there.map_or(0, |b| b as u64).max(1);
+                            let pool_free = crate::pool::texture_room();
                             let mut s = SMALL.lock().unwrap_or_else(|e| e.into_inner());
                             if s.0 != frame {
                                 *s = (frame, 0);
                             }
-                            let ok = s.1 + bytes <= SMALL_BUDGET;
+                            let ok = s.1 + bytes <= SMALL_BUDGET
+                                && crate::resource::pressure_budget_ok(memory, pool_free, bytes);
                             if ok {
                                 s.1 += bytes;
                             }
