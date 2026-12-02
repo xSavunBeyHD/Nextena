@@ -3459,8 +3459,9 @@ impl State {
                 // Or, a first upload, made without its largest level or two:
                 // a quarter or a sixteenth of the bytes, blurry instead of
                 // black until the card has room (`VICTORY_PRESSURE_LEVELS`;
-                // `resource::want_level` gives the levels back). 48 MiB of
-                // such copies a frame at most. (VIctory-NVIDIA 873d00c.)
+                // `resource::want_level` gives the levels back). 96 MiB of
+                // such copies a frame at most so vehicle/world/decal passes
+                // never stall into `refused_no_room`.
                 let reduced = !has_its_texture && !already_resident && !swaps && {
                     const TEXTURE_2D_VIEW: u32 = 4;
                     let levels = crate::resource::pressure_levels();
@@ -3475,7 +3476,7 @@ impl State {
                                 *s = (frame, 0);
                             }
                             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                            let ok = s.1 + bytes <= 48 << 20
+                            let ok = s.1 + bytes <= 96 << 20
                                 && crate::resource::texture_at(address, &resource)
                                     .is_some_and(|t| crate::resource::made_copy(t).is_none());
                             if ok {
@@ -3487,13 +3488,14 @@ impl State {
                         _ => false,
                     }
                 };
-                // Guaranteed small non-2D pass (Texture2DArray, TextureCube,
-                // Texture3D <= 256 KiB, capped at 6 MiB/frame) so reflection
-                // probes, small decal arrays, and LUTs never go pitch-black
-                // under VRAM pressure either.
+                // Guaranteed small/medium non-2D & decal pass (Texture2DArray,
+                // TextureCube, Texture3D, vehicle damage/dirt/decal layers
+                // <= 1 MiB, capped at 16 MiB/frame) so vehicle body panels,
+                // reflection probes, and decal masks never turn pitch-black
+                // under VRAM pressure.
                 let small_non2d = !has_its_texture && !already_resident && !swaps && !reduced && {
-                    const SMALL_MAX: u64 = 256 << 10;
-                    const SMALL_BUDGET: u64 = 6 << 20;
+                    const SMALL_MAX: u64 = 1 << 20;
+                    const SMALL_BUDGET: u64 = 16 << 20;
                     let levels = crate::resource::pressure_levels();
                     match heap.handle(index).and_then(crate::descriptor::view) {
                         Some(View::Placed(false, resource, _))
