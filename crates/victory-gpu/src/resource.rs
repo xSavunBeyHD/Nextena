@@ -2382,7 +2382,19 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    // Wall-clock time cap for one sweep pass (`VICTORY_SWEEP_BUDGET_MS`, default
+    // `12 ms`; `0`: uncapped) so holding the global `TEXTURES` mutex can never
+    // stall driving frames for 1–4 seconds. Start timing before the `by_age`
+    // pre-scan so the entire critical section is bounded.
+    static SWEEP_BUDGET_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let sweep_budget_ms = *SWEEP_BUDGET_MS.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_BUDGET_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(12)
+    });
     let all = textures();
+    let began = std::time::Instant::now();
     let full_len = all.len();
     // With a limit, scan a bounded rolling window (`PRESSURE_SWEEP_WINDOW`),
     // collecting idle candidates and sorting longest-idle first.
@@ -2392,6 +2404,12 @@ pub(crate) fn let_go_idle() {
         let pfrom = PRESSURE_FROM.load(Relaxed);
         let mut last_at = 0usize;
         for &at in all.range(pfrom..).take(PRESSURE_SWEEP_WINDOW) {
+            if sweep_budget_ms > 0
+                && (pressure_scanned & 255) == 255
+                && began.elapsed().as_millis() as u64 >= sweep_budget_ms
+            {
+                break;
+            }
             pressure_scanned += 1;
             last_at = at;
             // SAFETY: as below.
@@ -2418,22 +2436,11 @@ pub(crate) fn let_go_idle() {
     } else {
         PART
     };
-    // Wall-clock time cap for one sweep pass (`VICTORY_SWEEP_BUDGET_MS`, default
-    // `12 ms`; `0`: uncapped) so holding the global `TEXTURES` mutex can never
-    // stall driving frames for 1–4 seconds.
-    static SWEEP_BUDGET_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let sweep_budget_ms = *SWEEP_BUDGET_MS.get_or_init(|| {
-        std::env::var("VICTORY_SWEEP_BUDGET_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(12)
-    });
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let mut lock_checks = 0usize;
     let mut stale_checks = 0usize;
     let mut to_retire: Vec<std::sync::Arc<HostTexture>> = Vec::new();
-    let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most || (most != u64::MAX && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
             break;

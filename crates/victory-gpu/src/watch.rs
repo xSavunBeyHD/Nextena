@@ -3936,6 +3936,7 @@ fn bump_remap_epoch() {
 pub fn title_memory_remapped(at: usize, len: usize) {
     bump_remap_epoch();
     crate::host::card_steps::invalidate_mapped_range(at, len);
+    crate::shadow::title_memory_invalidated(at as u64, len as u64);
     forget_holes(at, len);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
@@ -3949,6 +3950,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 pub fn title_memory_unmapping(at: usize, len: usize) {
     bump_remap_epoch();
     crate::host::card_steps::invalidate_mapped_range(at, len);
+    crate::shadow::title_memory_invalidated(at as u64, len as u64);
     forget_holes(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -3977,6 +3979,15 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 pub fn title_memory_freed(at: usize, len: usize) {
     bump_remap_epoch();
     crate::host::card_steps::invalidate_mapped_range(at, len);
+    let eff_len = if len != 0 {
+        len
+    } else {
+        allocation_end(at, at).saturating_sub(at)
+    };
+    if eff_len != 0 {
+        crate::inplace::title_memory_freeing(at, eff_len);
+        crate::shadow::title_memory_invalidated(at as u64, eff_len as u64);
+    }
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {

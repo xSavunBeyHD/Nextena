@@ -858,6 +858,9 @@ pub(crate) struct BufferSweep {
     dirty_copies: Vec<usize>,
     /// Total active buffer-view slots tracked.
     active_views: u32,
+    /// Last observed `shadow::in_place_gen()`; bumped whenever `in_place_let_go`
+    /// evicts placed buffers so stale descriptor slots are remirrored immediately.
+    in_place_gen: u64,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
 }
@@ -1313,6 +1316,20 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
+    let cur_in_place_gen = crate::shadow::in_place_gen();
+    if kept.in_place_gen != cur_in_place_gen {
+        let (gen_now, dead_opt) = crate::shadow::freed_placed_since(kept.in_place_gen);
+        kept.in_place_gen = gen_now;
+        let invalidated = host.invalidate_buffer_slots_for(dead_opt.as_deref());
+        if invalidated > 0 || dead_opt.is_none() {
+            kept.clear_all();
+            tracing::info!(
+                invalidated,
+                gen = gen_now,
+                "invalidated stale buffer descriptor slots after in-place memory remap"
+            );
+        }
+    }
     let changed = {
         let _p2_chg = crate::phase2_prof::span(crate::phase2_prof::t::HBP_CHANGES);
         host.buffer_changes()
@@ -2152,7 +2169,7 @@ impl State {
             return None;
         }
         let l = &list.list;
-        let epoch = list.epoch();
+        let epoch = list.epoch() ^ crate::shadow::in_place_gen().rotate_left(32);
         // Vertex buffers the input layout reads (mesh/fullscreen draws have `p.slots == 0`).
         if p.slots != 0 {
             let need_vb = self.vb_dirty

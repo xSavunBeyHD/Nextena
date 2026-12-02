@@ -1483,15 +1483,137 @@ mod host {
     /// (2500/32767, ~7.6%) with smooth linear rescaling.
     const TRIGGER_DEADZONE: u8 = 30;
     const STICK_DEADZONE: f32 = 2500.0 / 32767.0;
+    const TRIGGER_AUTO_MIN: u8 = TRIGGER_DEADZONE + 1;
+    const TRIGGER_AUTO_MAX: u8 = 160;
+    const TRIGGER_AUTO_POLLS: u16 = 40; // ~320 ms steady at 8 ms poll interval
+    const TRIGGER_AUTO_MARGIN: u8 = 20;
 
-    fn apply_trigger(raw: u8, deadzone: bool) -> f32 {
+    fn parse_trigger_env(name: &str) -> Option<u8> {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .map(|v| v.min(240) as u8)
+    }
+
+    fn explicit_lt_deadzone() -> Option<u8> {
+        static DZ: LazyLock<Option<u8>> = LazyLock::new(|| parse_trigger_env("VICTORY_LT_DEADZONE"));
+        *DZ
+    }
+
+    fn explicit_rt_deadzone() -> Option<u8> {
+        static DZ: LazyLock<Option<u8>> = LazyLock::new(|| parse_trigger_env("VICTORY_RT_DEADZONE"));
+        *DZ
+    }
+
+    /// Per-slot resting trigger baseline tracker.
+    ///
+    /// Worn analog triggers (e.g. Logitech F310 resting at LT=90/255) leak
+    /// phantom brake/reverse input past the standard 30/255 XInput threshold.
+    /// Respects explicit `VICTORY_LT_DEADZONE` / `VICTORY_RT_DEADZONE`, or
+    /// auto-calibrates when a trigger sits steady at a non-zero value while no
+    /// buttons are pressed, and immediately auto-retracts if the trigger ever
+    /// returns lower (e.g. player released a trigger held at startup).
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct TriggerBaseline {
+        explicit: Option<u8>,
+        floor: u8,
+        steady_anchor: u8,
+        steady_max: u8,
+        steady_polls: u16,
+        auto_calibrated: bool,
+    }
+
+    impl TriggerBaseline {
+        pub(super) fn new(explicit: Option<u8>) -> Self {
+            Self {
+                explicit,
+                floor: explicit.unwrap_or(TRIGGER_DEADZONE),
+                steady_anchor: 0,
+                steady_max: 0,
+                steady_polls: 0,
+                auto_calibrated: false,
+            }
+        }
+
+        pub(super) fn reset(&mut self) {
+            *self = Self::new(self.explicit);
+        }
+
+        pub(super) fn threshold(
+            &mut self,
+            raw: u8,
+            buttons_idle: bool,
+            slot: usize,
+            label: &'static str,
+        ) -> u8 {
+            if let Some(dz) = self.explicit {
+                return dz;
+            }
+            if self.auto_calibrated {
+                if raw.saturating_add(TRIGGER_AUTO_MARGIN + 4) < self.floor {
+                    let lowered = raw
+                        .saturating_add(TRIGGER_AUTO_MARGIN)
+                        .max(TRIGGER_DEADZONE)
+                        .min(190);
+                    self.floor = lowered;
+                    if self.floor <= TRIGGER_DEADZONE {
+                        self.auto_calibrated = false;
+                        self.steady_polls = 0;
+                    }
+                    tracing::info!(
+                        slot,
+                        trigger = label,
+                        raw,
+                        floor = self.floor,
+                        "retracted XInput trigger drift baseline"
+                    );
+                }
+                return self.floor;
+            }
+            if buttons_idle && (TRIGGER_AUTO_MIN..=TRIGGER_AUTO_MAX).contains(&raw) {
+                if self.steady_polls == 0 || raw.abs_diff(self.steady_anchor) <= 6 {
+                    if self.steady_polls == 0 {
+                        self.steady_anchor = raw;
+                        self.steady_max = raw;
+                    } else {
+                        self.steady_max = self.steady_max.max(raw);
+                    }
+                    self.steady_polls = self.steady_polls.saturating_add(1);
+                    if self.steady_polls >= TRIGGER_AUTO_POLLS {
+                        self.floor = self
+                            .steady_max
+                            .saturating_add(TRIGGER_AUTO_MARGIN)
+                            .min(190);
+                        self.auto_calibrated = true;
+                        tracing::info!(
+                            slot,
+                            trigger = label,
+                            resting = self.steady_max,
+                            floor = self.floor,
+                            "auto-calibrated resting XInput trigger drift"
+                        );
+                    }
+                } else {
+                    self.steady_anchor = raw;
+                    self.steady_max = raw;
+                    self.steady_polls = 1;
+                }
+            } else {
+                self.steady_polls = 0;
+            }
+            self.floor
+        }
+    }
+
+    fn apply_trigger_threshold(raw: u8, threshold: u8, deadzone: bool) -> f32 {
         if !deadzone {
             return f32::from(raw) / 255.0;
         }
-        if raw <= TRIGGER_DEADZONE {
+        let t = threshold.min(240);
+        if raw <= t {
             0.0
         } else {
-            f32::from(raw - TRIGGER_DEADZONE) / f32::from(255 - TRIGGER_DEADZONE)
+            f32::from(raw - t) / f32::from(255 - t)
         }
     }
 
@@ -1508,15 +1630,20 @@ mod host {
         }
     }
 
-    /// Converts an XInput gamepad reading, applying deadzone when `deadzone` is true.
-    pub(super) fn convert_with_deadzone(pad: &XINPUT_GAMEPAD, deadzone: bool) -> PadState {
+    /// Converts an XInput gamepad reading with explicit per-trigger thresholds.
+    pub(super) fn convert_with_thresholds(
+        pad: &XINPUT_GAMEPAD,
+        deadzone: bool,
+        lt_threshold: u8,
+        rt_threshold: u8,
+    ) -> PadState {
         PadState {
             buttons: BUTTONS
                 .iter()
                 .filter(|(host, _)| pad.wButtons & host != 0)
                 .fold(0, |all, (_, bit)| all | bit),
-            left_trigger: apply_trigger(pad.bLeftTrigger, deadzone),
-            right_trigger: apply_trigger(pad.bRightTrigger, deadzone),
+            left_trigger: apply_trigger_threshold(pad.bLeftTrigger, lt_threshold, deadzone),
+            right_trigger: apply_trigger_threshold(pad.bRightTrigger, rt_threshold, deadzone),
             left_x: apply_stick(pad.sThumbLX, deadzone),
             left_y: apply_stick(pad.sThumbLY, deadzone),
             right_x: apply_stick(pad.sThumbRX, deadzone),
@@ -1524,14 +1651,22 @@ mod host {
         }
     }
 
+    /// Converts an XInput gamepad reading, applying standard deadzone when `deadzone` is true.
+    #[cfg(test)]
+    pub(super) fn convert_with_deadzone(pad: &XINPUT_GAMEPAD, deadzone: bool) -> PadState {
+        convert_with_thresholds(pad, deadzone, TRIGGER_DEADZONE, TRIGGER_DEADZONE)
+    }
+
     /// Converts an XInput gamepad reading using the runtime `VICTORY_PAD_DEADZONE` policy.
+    #[cfg(test)]
     pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
         convert_with_deadzone(pad, pad_deadzone())
     }
 
-    #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        lt_base: [TriggerBaseline; PADS],
+        rt_base: [TriggerBaseline; PADS],
         mouse_locked: bool,
         just_locked: bool,
         toggle_was_down: bool,
@@ -1540,6 +1675,33 @@ mod host {
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
         mouse_buttons: MouseButtons,
+    }
+
+    impl Default for Host {
+        fn default() -> Self {
+            let lt = explicit_lt_deadzone();
+            let rt = explicit_rt_deadzone();
+            if lt.is_some() || rt.is_some() {
+                tracing::info!(
+                    lt_deadzone = lt.unwrap_or(TRIGGER_DEADZONE),
+                    rt_deadzone = rt.unwrap_or(TRIGGER_DEADZONE),
+                    "XInput trigger deadzone override active"
+                );
+            }
+            Self {
+                empty_until: [None; PADS],
+                lt_base: [TriggerBaseline::new(lt); PADS],
+                rt_base: [TriggerBaseline::new(rt); PADS],
+                mouse_locked: false,
+                just_locked: false,
+                toggle_was_down: false,
+                click_was_down: false,
+                anchor: (0, 0),
+                mouse_last_poll: None,
+                mouse_look: MouseLook::default(),
+                mouse_buttons: MouseButtons::default(),
+            }
+        }
     }
 
     impl Host {
@@ -1584,11 +1746,17 @@ mod host {
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                self.lt_base[slot].reset();
+                self.rt_base[slot].reset();
                 return None;
             }
             self.empty_until[slot] = None;
+            let deadzone = pad_deadzone();
+            let buttons_idle = state.Gamepad.wButtons == 0;
+            let lt_dz = self.lt_base[slot].threshold(state.Gamepad.bLeftTrigger, buttons_idle, slot, "LT");
+            let rt_dz = self.rt_base[slot].threshold(state.Gamepad.bRightTrigger, buttons_idle, slot, "RT");
             #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
+            let mut pad = convert_with_thresholds(&state.Gamepad, deadzone, lt_dz, rt_dz);
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -2482,5 +2650,36 @@ mod tests {
         let active = host::convert_with_deadzone(&pressed, true);
         assert!((active.left_trigger - 1.0).abs() < 1e-4);
         assert!(active.right_trigger > 0.45 && active.right_trigger < 0.55);
+
+        // Explicit high threshold (e.g. Logitech F310 resting at LT=90 with VICTORY_LT_DEADZONE=115).
+        let f310_rest = XINPUT_GAMEPAD {
+            bLeftTrigger: 90,
+            bRightTrigger: 0,
+            ..Default::default()
+        };
+        let rest_out = host::convert_with_thresholds(&f310_rest, true, 115, 30);
+        assert_eq!(rest_out.left_trigger, 0.0);
+        let f310_half = XINPUT_GAMEPAD {
+            bLeftTrigger: 185,
+            ..Default::default()
+        };
+        let half_out = host::convert_with_thresholds(&f310_half, true, 115, 30);
+        assert!((half_out.left_trigger - 0.5).abs() < 0.01);
+        let f310_full = XINPUT_GAMEPAD {
+            bLeftTrigger: 255,
+            ..Default::default()
+        };
+        assert!((host::convert_with_thresholds(&f310_full, true, 115, 30).left_trigger - 1.0).abs() < 1e-4);
+
+        // Automatic resting-trigger drift calibration + auto-retract when trigger releases lower.
+        let mut base = host::TriggerBaseline::new(None);
+        for _ in 0..39 {
+            assert_eq!(base.threshold(90, true, 0, "LT"), 30);
+        }
+        assert_eq!(base.threshold(90, true, 0, "LT"), 110);
+        // Pulling further never raises the floor.
+        assert_eq!(base.threshold(255, true, 0, "LT"), 110);
+        // Releasing all the way to 0 retracts back to standard 30.
+        assert_eq!(base.threshold(0, true, 0, "LT"), 30);
     }
 }

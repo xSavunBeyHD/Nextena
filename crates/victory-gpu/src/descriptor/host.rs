@@ -2973,6 +2973,48 @@ impl HostHeap {
         self.changed.take()
     }
 
+    /// Invalidates host descriptor cache entries (`quick` / `made`) and marks
+    /// `changed` for buffer slots whose mirrored host resource was evicted by
+    /// `shadow::in_place_let_go` (so the next `mirror()` re-makes both the
+    /// descriptor slot and its raw twin onto the new live buffer instead of
+    /// pointing at dead physical pages). Passing `None` conservatively
+    /// invalidates all buffer slots.
+    pub(crate) fn invalidate_buffer_slots_for(&self, dead_resources: Option<&[usize]>) -> usize {
+        use std::sync::atomic::Ordering::Acquire;
+        if self.sampler {
+            return 0;
+        }
+        if let Some(dead) = dead_resources
+            && dead.is_empty()
+        {
+            return 0;
+        }
+        let mut invalidated = 0usize;
+        for slot in self.buffers.all(u64::MAX) {
+            let idx = slot as usize;
+            if let Some(dead) = dead_resources {
+                let raw = self.kept_raw.get(idx).map_or(0, |a| a.load(Acquire));
+                if raw == 0 || !dead.contains(&raw) {
+                    continue;
+                }
+            }
+            let _held = self.made.lock(slot);
+            if let Some(dead) = dead_resources {
+                let raw = self.kept_raw.get(idx).map_or(0, |a| a.load(Acquire));
+                if raw == 0 || !dead.contains(&raw) {
+                    continue;
+                }
+            }
+            if self.made.get(slot).unwrap_or(0) != 0 {
+                self.quick_is(slot, 0);
+                self.made.set(slot, 0);
+                self.changed.put(slot);
+                invalidated += 1;
+            }
+        }
+        invalidated
+    }
+
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.

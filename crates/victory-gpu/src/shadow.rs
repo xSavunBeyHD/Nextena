@@ -62,6 +62,15 @@ pub(crate) struct Shadow {
     /// than the copy for good, so a refresh that cannot tell what the CPU
     /// wrote (not watched) leaves them out.
     card_owned: Mutex<crate::wc::Ranges>,
+    /// Lock-free mirror of `!card_owned.is_empty()` so [`let_go_idle`] skips
+    /// windows that hold GPU-only shader writes without taking `card_owned`'s lock.
+    has_card_owned: std::sync::atomic::AtomicBool,
+    /// Per-64 KiB page bitmap (indexed by `addr / PAGE - start / PAGE`) of pages
+    /// whose title memory was unmapped, remapped, or freed since last copied.
+    /// Forces a whole-page upload in [`Shadow::take`] even under
+    /// `VICTORY_WC_KEEP_STORES=1` so zeroed/reused respawn data overwrites stale
+    /// GPU shader output on the card.
+    force_whole_pages: Box<[AtomicU64]>,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -3660,6 +3669,12 @@ pub(crate) fn let_go_idle() {
             if Arc::strong_count(s) != 1 || crate::host::references(&s.buffer) != 1 {
                 continue;
             }
+            // Never evict a window holding GPU-only shader writes
+            // (`VICTORY_WC_NO_BACK` / `keep_stores`): its newest bytes live only
+            // on the card, so evicting it during a death/pause blackout destroys them.
+            if s.stores_kept() || s.has_card_owned.load(Ordering::Acquire) {
+                continue;
+            }
             let used = s.used.load(Ordering::Relaxed);
             let vram_only = s.card_direct() || s.mapped;
             if vram_only {
@@ -3847,6 +3862,11 @@ impl Shadow {
             pending: Mutex::default(),
             pending_count: std::sync::atomic::AtomicUsize::new(0),
             card_owned: Mutex::default(),
+            has_card_owned: std::sync::atomic::AtomicBool::new(false),
+            force_whole_pages: (0..(pages as usize).div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
@@ -4656,6 +4676,7 @@ impl Shadow {
             return;
         }
         self.card_owned.lock().unwrap_or_else(|e| e.into_inner()).add(from, to);
+        self.has_card_owned.store(true, Ordering::Release);
         crate::census::note(from, to);
         // Title memory there holds older bytes than the card: a refresh of a
         // part the CPU wrote sends up only the dwords it changed, not the
@@ -4668,6 +4689,84 @@ impl Shadow {
         } else {
             crate::wc::uncarded((to - from) as u64);
         }
+    }
+
+    /// Title memory `[at, at + len)` was unmapped, remapped, or freed: clear
+    /// GPU ownership (`card_owned`), mark overlapping pages for whole-page
+    /// upload (bypassing dword diffing under `VICTORY_WC_KEEP_STORES=1`), and
+    /// drop stale copy timestamps so the next refresh sends fresh bytes whole.
+    pub(crate) fn invalidate_range(&self, at: u64, len: u64) {
+        if self.place.is_some() || len == 0 {
+            return;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let req_start = at as usize;
+        let req_end = req_start.saturating_add(len as usize);
+        let (from, to) = (req_start.max(start), req_end.min(end));
+        if from >= to {
+            return;
+        }
+        if self.has_card_owned.load(Ordering::Acquire) {
+            let mut owned = self.card_owned.lock().unwrap_or_else(|e| e.into_inner());
+            owned.remove(from, to);
+            if owned.is_empty() {
+                self.has_card_owned.store(false, Ordering::Release);
+            }
+        }
+        let base = start / PAGE;
+        let first_page = from / PAGE;
+        let last_page = (to - 1) / PAGE;
+        for page in first_page..=last_page {
+            let p = page - base;
+            if let Some(slot) = self.force_whole_pages.get(p >> 6) {
+                let bit = 1u64 << (p & 63);
+                if slot.load(Ordering::Relaxed) & bit == 0 {
+                    slot.fetch_or(bit, Ordering::Release);
+                }
+            }
+        }
+        {
+            let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            for page in first_page..=last_page {
+                if let Some(c) = copied.get_mut(page - base) {
+                    *c = 0;
+                }
+            }
+            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+            for slot in ranged.iter_mut() {
+                if slot.2 != 0 && slot.0 < to && slot.1 > from {
+                    *slot = (0, 0, 0);
+                }
+            }
+        }
+        if self.landing.load(Ordering::Acquire) {
+            let kfirst = start / KERNEL_PAGE;
+            let kfrom = from / KERNEL_PAGE - kfirst;
+            let kto = to.div_ceil(KERNEL_PAGE) - kfirst;
+            let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+            for kp in kfrom..kto {
+                if let Some(word) = bits.get_mut(kp / 64) {
+                    *word &= !(1u64 << (kp % 64));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn take_force_whole_page(&self, page: usize, whole_page_covered: bool) -> bool {
+        let base = self.start as usize / PAGE;
+        let p = page - base;
+        let Some(slot) = self.force_whole_pages.get(p >> 6) else {
+            return false;
+        };
+        let bit = 1u64 << (p & 63);
+        if slot.load(Ordering::Acquire) & bit == 0 {
+            return false;
+        }
+        if whole_page_covered {
+            slot.fetch_and(!bit, Ordering::AcqRel);
+        }
+        true
     }
 
     /// At submission: copies what changed of `[address, address + len)`
@@ -5048,6 +5147,7 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        let end = (self.start + self.len) as usize;
         let mut batched_card_runs: Vec<(usize, usize)> = Vec::new();
         let mut stats_total = 0u64;
         let mut stats_same = 0u64;
@@ -5068,7 +5168,10 @@ impl Shadow {
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
                 stats_total += n as u64;
-                if whole {
+                let page = at / PAGE;
+                let whole_page_covered = (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to;
+                let page_forced = self.take_force_whole_page(page, whole_page_covered);
+                if whole || page_forced {
                     held.copy_from_slice(title);
                     self.changed(at - start, at - start + n);
                     batched_card_runs.push((at - start, at - start + n));
@@ -5939,6 +6042,98 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+/// Monotonic generation bumped whenever [`in_place_let_go`] evicts at least one
+/// in-place [`Shadow`]. Consumers (`HostHeap`, `BufferSweep`, `State` VB/IB)
+/// check this with a single `Acquire` load to invalidate stale descriptor slots
+/// and cached bindings that still point at dead physical pages.
+static IN_PLACE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Bounded log of `(gen, raw_ID3D12Resource_ptr)` evicted by [`in_place_let_go`],
+/// plus the lowest `gen` still retained (`0` when nothing was evicted from the
+/// front yet).
+static FREED_PLACED: Mutex<(u64, Vec<(u64, usize)>)> = Mutex::new((0, Vec::new()));
+
+const FREED_PLACED_CAP: usize = 4096;
+
+#[inline]
+pub(crate) fn in_place_gen() -> u64 {
+    IN_PLACE_GEN.load(Ordering::Acquire)
+}
+
+/// Returns `(current_gen, Some(dead_resource_ptrs))` for every in-place buffer
+/// evicted after `since_gen`, or `(current_gen, None)` if the log overflowed
+/// and the caller should conservatively invalidate all buffer slots.
+pub(crate) fn freed_placed_since(since_gen: u64) -> (u64, Option<Vec<usize>>) {
+    let cur = IN_PLACE_GEN.load(Ordering::Acquire);
+    if cur == since_gen {
+        return (cur, Some(Vec::new()));
+    }
+    let log = FREED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
+    if log.0 > since_gen {
+        return (cur, None);
+    }
+    let mut ptrs: Vec<usize> = log
+        .1
+        .iter()
+        .filter(|&&(g, _)| g > since_gen)
+        .map(|&(_, ptr)| ptr)
+        .collect();
+    ptrs.sort_unstable();
+    ptrs.dedup();
+    (cur, Some(ptrs))
+}
+
+fn record_freed_placed(ptrs: &[usize]) {
+    if ptrs.is_empty() {
+        return;
+    }
+    let mut log = FREED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
+    let next_gen = IN_PLACE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    for &ptr in ptrs {
+        log.1.push((next_gen, ptr));
+    }
+    if log.1.len() > FREED_PLACED_CAP {
+        let drop_n = log.1.len() - FREED_PLACED_CAP;
+        let dropped_max = log.1[drop_n - 1].0;
+        log.0 = log.0.max(dropped_max);
+        log.1.drain(..drop_n);
+    }
+}
+
+/// Title memory `[at, at + len)` was unmapped, remapped, or freed: invalidate
+/// non-in-place shadow copies overlapping `[at, at + len)` so stale
+/// `VICTORY_WC_NO_BACK` / `VICTORY_WC_KEEP_STORES` card state cannot leak into
+/// newly mapped respawn geometry.
+pub(crate) fn title_memory_invalidated(at: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let mut victims: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for (&(start, slen), shadow) in map.range(..(end, 0)) {
+            if start.saturating_add(slen) > at && shadow.place.is_none() {
+                victims.push(shadow.clone());
+            }
+        }
+    }
+    {
+        let map = buffers_read();
+        for (_, entry) in map.range(..(end, 0)) {
+            if entry.end > at
+                && let Some(shadow) = &entry.shadow
+                && shadow.place.is_none()
+            {
+                victims.push(shadow.clone());
+            }
+        }
+    }
+    for shadow in victims {
+        shadow.invalidate_range(at, len);
+    }
+}
+
 /// Title memory `[at, at + len)` is about to show something else or be
 /// given up: what is in place there (`crate::inplace`) is taken out of the
 /// tables, so that the next ask makes a copy or opens the memory anew, and
@@ -5948,23 +6143,33 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        // Check every window starting below `end` (not only within `WINDOW`
+        // bytes of `at`) so multi-cell loose windows (> 4 MiB) are never missed.
         let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
-            .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
+            .range(..(end, 0))
+            .filter(|(key, shadow)| shadow.place.is_some() && key.0.saturating_add(key.1) > at)
             .map(|(key, _)| *key)
             .collect();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
-        // As `lookup` finds a buffer: among the 256 that start below.
+        // Scan all buffers starting below `end` so a large heap buffer is never
+        // skipped when >256 smaller buffers start between it and `end`.
         let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+        for (_, entry) in map.range_mut(..(end, 0)) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
                 gone.extend(entry.shadow.take());
             }
         }
     }
     let n = gone.len() as u64;
+    if !gone.is_empty() {
+        let ptrs: Vec<usize> = gone
+            .iter()
+            .map(|s| windows::core::Interface::as_raw(&s.buffer) as usize)
+            .collect();
+        record_freed_placed(&ptrs);
+    }
     for shadow in gone {
         crate::host::retire(shadow);
     }
@@ -6066,14 +6271,25 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
+        // title's 32-bit graphics heap in place, big or not. Verify the remap
+        // epoch stayed unchanged across opening so a concurrent remap cannot
+        // leave a buffer pointing at stale physical pages.
+        let remap_before = crate::watch::remap_epoch();
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            if crate::watch::remap_epoch() == remap_before {
+                entry.shadow = Some(shadow);
+                return entry.shadow.clone();
+            }
+            crate::host::retire(shadow);
         }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            if crate::watch::remap_epoch() == remap_before {
+                entry.shadow = Some(shadow);
+                return entry.shadow.clone();
+            }
+            crate::host::retire(shadow);
         }
         // Try placing big title buffers directly into local VRAM first when
         // `VICTORY_SEND_OWN` allows plain host-heap CPU backing: avoids
@@ -6467,10 +6683,28 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         Some(shadow)
     };
     // In place, if asked for and the window's memory can be opened: the
-    // window is the title's own memory, with nothing to copy.
+    // window is the title's own memory, with nothing to copy. Snapshot
+    // `remap_epoch` before opening (the `LOOSE` lock is not held here) so a
+    // concurrent `title_memory_unmapping` / `in_place_let_go` cannot race and
+    // leave a dead placed view in `LOOSE`.
+    let remap_before = crate::watch::remap_epoch();
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        return finish(shadow);
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(theirs) = map.get(&(start, len)) {
+            note(theirs);
+            let out = theirs.clone();
+            drop(map);
+            crate::host::retire(shadow);
+            return Some(out);
+        }
+        if crate::watch::remap_epoch() == remap_before {
+            note(&shadow);
+            map.insert((start, len), shadow.clone());
+            return Some(shadow);
+        }
+        drop(map);
+        crate::host::retire(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
@@ -6820,6 +7054,18 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+
+    #[test]
+    fn freed_placed_log_tracks_generations_and_deduplicates() {
+        let before = super::in_place_gen();
+        super::record_freed_placed(&[0xdead_1000, 0xdead_2000, 0xdead_1000]);
+        let (after, ptrs) = super::freed_placed_since(before);
+        assert!(after > before);
+        assert_eq!(ptrs, Some(vec![0xdead_1000, 0xdead_2000]));
+        let (same, empty) = super::freed_placed_since(after);
+        assert_eq!(same, after);
+        assert_eq!(empty, Some(Vec::new()));
     }
 }
 
