@@ -190,7 +190,7 @@ $fontBtnBig = New-Object System.Drawing.Font("Segoe UI", 11.5, [System.Drawing.F
 $fontBtn    = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "Nextena Launcher v0.5.6"
+$form.Text = "Nextena Launcher v0.6.0"
 $form.Size = New-Object System.Drawing.Size(760, 690)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedSingle"
@@ -238,7 +238,7 @@ function New-Button($text, $x, $y, $w, $h, $bg, $fg, $font) {
 
 # Header
 $form.Controls.Add((New-Label "NEXTENA LAUNCHER" 20 14 260 30 $fontTitle $cAccent))
-$form.Controls.Add((New-Label "v0.5.6  |  DirectStorage Coalescing  |  Zero-Black  |  2-Tier VRAM" 280 23 450 20 $fontSub $cMuted))
+$form.Controls.Add((New-Label "v0.6.0  |  DirectStorage Coalescing  |  Zero-Black  |  Async TexVault" 280 23 450 20 $fontSub $cMuted))
 $hwText = "$($hw.CpuName) ($($hw.Threads)T)  •  $($hw.RamGB) GB RAM  •  $($hw.GpuName) (~$($hw.VramGB) GB)  •  $($hw.Drive) ($($hw.Media))"
 $form.Controls.Add((New-Label $hwText 22 48 700 20 $fontSub $cMuted))
 
@@ -403,7 +403,7 @@ $SaveAll = {
 }
 
 # Bottom Action Buttons
-$btnPlay = New-Button "OYUNU BASLAT  (NEXTENA v0.5.6)" 20 584 295 46 $cAccent $cBg $fontBtnBig
+$btnPlay = New-Button "OYUNU BASLAT  (NEXTENA v0.6.0)" 20 584 295 46 $cAccent $cBg $fontBtnBig
 $btnPlay.Add_Click({
     & $SaveAll
     $rt = Build-RuntimeEnv $ini $extra $hw

@@ -23,7 +23,7 @@
 //! same bytes (at least `MIN_PREFIX` of them) have the same larger levels.
 //! A texture shown wrong would be one of two such. Files are never trimmed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -75,10 +75,47 @@ struct Entry {
     levels: u32,
 }
 
+struct KeptCache {
+    map: HashMap<u128, Arc<Vec<u8>>>,
+    order: VecDeque<u128>,
+    bytes: u64,
+}
+
+impl KeptCache {
+    fn new() -> Self {
+        Self { map: HashMap::new(), order: VecDeque::new(), bytes: 0 }
+    }
+
+    fn get(&self, blob: u128) -> Option<Arc<Vec<u8>>> {
+        self.map.get(&blob).cloned()
+    }
+
+    fn insert(&mut self, blob: u128, data: Arc<Vec<u8>>, limit: u64) -> u64 {
+        let len = data.len() as u64;
+        if len > limit || self.map.contains_key(&blob) {
+            return self.bytes;
+        }
+        while self.bytes + len > limit {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.map.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(evicted.len() as u64);
+            }
+        }
+        if self.bytes + len <= limit {
+            self.bytes += len;
+            self.map.insert(blob, data);
+            self.order.push_back(blob);
+        }
+        self.bytes
+    }
+}
+
 struct Store {
     folder: PathBuf,
     index: Mutex<HashMap<Key, Entry>>,
-    kept: Mutex<HashMap<u128, Arc<Vec<u8>>>>,
+    kept: Mutex<KeptCache>,
     kept_bytes: AtomicU64,
     jobs: Mutex<mpsc::Sender<Job>>,
     /// Contents given to it this run (digests of whole textures).
@@ -114,16 +151,22 @@ fn store() -> Option<&'static Store> {
             let folder = PathBuf::from(std::env::var_os("VICTORY_TEXTURE_STORE").filter(|v| !v.is_empty() && v != "0")?);
             std::fs::create_dir_all(&folder).ok()?;
             let mut index = HashMap::new();
+            let mut preload_blobs: Vec<u128> = Vec::new();
+            let mut preload_seen = std::collections::HashSet::new();
             if let Ok(text) = std::fs::read_to_string(folder.join("index.txt")) {
                 for (key, entry) in text.lines().filter_map(parse_line) {
                     // (A blob whose file is gone is no entry.)
                     index.insert(key, entry);
+                    if preload_seen.insert(entry.blob) {
+                        preload_blobs.push(entry.blob);
+                    }
                 }
             }
             STATS[0].store(index.len() as u64, Relaxed);
             tracing::info!(
                 folder = %folder.display(),
                 keys = index.len(),
+                unique_blobs = preload_blobs.len(),
                 "texture store: larger levels kept from earlier runs (VICTORY_TEXTURE_STORE)"
             );
             let (send, receive) = mpsc::channel::<Job>();
@@ -158,14 +201,54 @@ fn store() -> Option<&'static Store> {
                     }
                 })
                 .ok()?;
-            Some(Store {
-                folder,
+            let store_val = Store {
+                folder: folder.clone(),
                 index: Mutex::new(index),
-                kept: Mutex::new(HashMap::new()),
+                kept: Mutex::new(KeptCache::new()),
                 kept_bytes: AtomicU64::new(0),
                 jobs: Mutex::new(send),
                 seen: Mutex::new(std::collections::HashSet::new()),
-            })
+            };
+            if !preload_blobs.is_empty() {
+                let preload_dir = folder;
+                std::thread::Builder::new()
+                    .name("texstore preload".into())
+                    .spawn(move || {
+                        let limit = kept_ram_limit();
+                        let mut loaded = 0u64;
+                        // Warm newest cached blobs first so recent areas hit RAM immediately at 0 ms.
+                        for blob in preload_blobs.into_iter().rev() {
+                            if crate::residency::pressured() {
+                                break;
+                            }
+                            let Some(store) = STORE.get().and_then(Option::as_ref) else {
+                                break;
+                            };
+                            if store.kept_bytes.load(Relaxed) >= limit {
+                                break;
+                            }
+                            if store.kept.lock().unwrap_or_else(|e| e.into_inner()).get(blob).is_some() {
+                                continue;
+                            }
+                            let Ok(data) = std::fs::read(preload_dir.join(format!("{blob:032x}.lv"))) else {
+                                continue;
+                            };
+                            let arc = Arc::new(data);
+                            let total = store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(blob, arc, limit);
+                            store.kept_bytes.store(total, Relaxed);
+                            loaded += 1;
+                        }
+                        if loaded > 0 {
+                            tracing::info!(
+                                preloaded_blobs = loaded,
+                                ram_mb = STORE.get().and_then(Option::as_ref).map_or(0, |s| s.kept_bytes.load(Relaxed) >> 20),
+                                "texture store: async RAM preload complete"
+                            );
+                        }
+                    })
+                    .ok();
+            }
+            Some(store_val)
         })
         .as_ref()
 }
@@ -247,10 +330,12 @@ fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)
             index.insert(*k, *e);
         }
     }
-    if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= kept_ram_limit() {
-        store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
-        store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(blob, bytes.clone());
-    }
+    let total = store
+        .kept
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(blob, bytes.clone(), kept_ram_limit());
+    store.kept_bytes.store(total, Relaxed);
     STATS[1].fetch_add(1, Relaxed);
     Some((blob, bytes, entries))
 }
@@ -266,16 +351,18 @@ pub(crate) fn find(shape: Shape, level: u32, smaller: &[u8]) -> Option<Arc<Vec<u
     if entry.levels != level {
         return None;
     }
-    let kept = store.kept.lock().unwrap_or_else(|e| e.into_inner()).get(&entry.blob).cloned();
+    let kept = store.kept.lock().unwrap_or_else(|e| e.into_inner()).get(entry.blob);
     let bytes = match kept {
         Some(bytes) => bytes,
         None => {
             let bytes = Arc::new(std::fs::read(store.folder.join(format!("{:032x}.lv", entry.blob))).ok()?);
             STATS[4].fetch_add(1, Relaxed);
-            if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= kept_ram_limit() {
-                store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
-                store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(entry.blob, bytes.clone());
-            }
+            let total = store
+                .kept
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(entry.blob, bytes.clone(), kept_ram_limit());
+            store.kept_bytes.store(total, Relaxed);
             bytes
         }
     };
@@ -322,5 +409,17 @@ mod tests {
         assert_eq!(kept_ram_limit_for(None, Some(32 * GIB)), 2048 * MIB);
         assert_eq!(kept_ram_limit_for(Some(512), Some(16 * GIB)), 512 * MIB);
         assert_eq!(kept_ram_limit_for(Some(10), Some(16 * GIB)), 64 * MIB);
+    }
+
+    #[test]
+    fn kept_cache_evicts_oldest_when_full() {
+        let mut cache = KeptCache::new();
+        assert_eq!(cache.insert(1, Arc::new(vec![0u8; 60]), 100), 60);
+        assert_eq!(cache.insert(2, Arc::new(vec![0u8; 40]), 100), 100);
+        // Inserting 50 bytes evicts blob 1 (60 bytes) so total is 90 <= 100.
+        assert_eq!(cache.insert(3, Arc::new(vec![0u8; 50]), 100), 90);
+        assert!(cache.get(1).is_none());
+        assert!(cache.get(2).is_some());
+        assert!(cache.get(3).is_some());
     }
 }
