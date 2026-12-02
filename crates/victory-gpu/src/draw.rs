@@ -861,6 +861,12 @@ pub(crate) struct BufferSweep {
     /// Last observed `shadow::in_place_gen()`; bumped whenever `in_place_let_go`
     /// evicts placed buffers so stale descriptor slots are remirrored immediately.
     in_place_gen: u64,
+    /// Last observed `watch::remap_epoch()` while `remirror_watch` is active.
+    last_remap_epoch: u64,
+    /// Recently invalidated buffer slots `(slot, until_frame)` watched across
+    /// an unmap->remap gap so a slot mirrored while temporarily unmapped (or
+    /// null) re-binds immediately once the new physical pages arrive.
+    remirror_watch: Vec<(u32, u64)>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
 }
@@ -872,6 +878,25 @@ impl BufferSweep {
         self.copies.clear();
         self.dirty_copies.clear();
         self.active_views = 0;
+    }
+
+    fn evict_slots(&mut self, slots: &[u32]) {
+        for &slot in slots {
+            if self.has_slot(slot) {
+                self.set(slot, None, 0, false);
+            }
+        }
+    }
+
+    fn watch_slots(&mut self, slots: &[u32], until_frame: u64) {
+        const CAP: usize = 2048;
+        for &slot in slots {
+            if let Some(entry) = self.remirror_watch.iter_mut().find(|(s, _)| *s == slot) {
+                entry.1 = entry.1.max(until_frame);
+            } else if self.remirror_watch.len() < CAP {
+                self.remirror_watch.push((slot, until_frame));
+            }
+        }
     }
 
     #[inline]
@@ -1316,20 +1341,52 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
+    let mut forced_remirror: Vec<u32> = Vec::new();
     let cur_in_place_gen = crate::shadow::in_place_gen();
     if kept.in_place_gen != cur_in_place_gen {
         let (gen_now, dead_opt) = crate::shadow::freed_placed_since(kept.in_place_gen);
         kept.in_place_gen = gen_now;
         let invalidated = host.invalidate_buffer_slots_for(dead_opt.as_deref());
-        if invalidated > 0 || dead_opt.is_none() {
+        if dead_opt.is_none() {
             kept.clear_all();
             tracing::info!(
-                invalidated,
+                invalidated = invalidated.len(),
+                gen = gen_now,
+                "invalidated all buffer descriptor slots after in-place log overflow"
+            );
+        } else if !invalidated.is_empty() {
+            // Surgical per-slot eviction (avoids clearing all ~80k tracked slots).
+            kept.evict_slots(&invalidated);
+            kept.watch_slots(&invalidated, frame.saturating_add(16));
+            kept.last_remap_epoch = crate::watch::remap_epoch();
+            forced_remirror.extend_from_slice(&invalidated);
+            tracing::info!(
+                invalidated = invalidated.len(),
                 gen = gen_now,
                 "invalidated stale buffer descriptor slots after in-place memory remap"
             );
         }
     }
+    if !kept.remirror_watch.is_empty() {
+        kept.remirror_watch.retain(|&(_, until)| frame <= until);
+        let remap_now = crate::watch::remap_epoch();
+        let remap_changed = remap_now != kept.last_remap_epoch;
+        kept.last_remap_epoch = remap_now;
+        let retry: Vec<u32> = kept
+            .remirror_watch
+            .iter()
+            .filter_map(|&(slot, _)| {
+                (remap_changed || host.kept_raw_is_null(slot)).then_some(slot)
+            })
+            .collect();
+        if !retry.is_empty() {
+            host.force_remake_slots(&retry);
+            kept.evict_slots(&retry);
+            forced_remirror.extend_from_slice(&retry);
+        }
+    }
+    forced_remirror.sort_unstable();
+    forced_remirror.dedup();
     let changed = {
         let _p2_chg = crate::phase2_prof::span(crate::phase2_prof::t::HBP_CHANGES);
         host.buffer_changes()
@@ -1363,11 +1420,22 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         } else {
             changed
         };
+        if !forced_remirror.is_empty() {
+            slots.extend_from_slice(&forced_remirror);
+            slots.sort_unstable();
+            slots.dedup();
+        }
         // Pre-filter slots owned by a draw table (`copied_tabled`) AND slots
         // whose descriptor record + host mirror + live generation are completely
         // unchanged since the last pass (skipping ~85% of `mirror()` + `buffer_copy()`!).
+        // Explicitly invalidated remap slots bypass `copied_tabled` so they always
+        // re-mirror onto the new live buffer immediately.
         let mut skipped = 0u64;
         slots.retain(|&index| {
+            let forced = !forced_remirror.is_empty() && forced_remirror.binary_search(&index).is_ok();
+            if forced {
+                return true;
+            }
             if host.copied_tabled(index, frame) {
                 if kept.has_slot(index) {
                     kept.set(index, None, 0, false);
@@ -1414,11 +1482,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
     }
     let heap = Shared(heap);
+    let forced_ref = &forced_remirror;
     // What a slot of the title's shows: its copy and range, and whether it is
     // an unordered view.
     let look = |index: u32| {
-        // A draw's table's: the draw brings what it reads up to date.
-        if host.copied_tabled(index, frame) {
+        let forced = !forced_ref.is_empty() && forced_ref.binary_search(&index).is_ok();
+        // A draw's table's: the draw brings what it reads up to date (unless
+        // explicitly invalidated after an in-place memory remap).
+        if !forced && host.copied_tabled(index, frame) {
             crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_SKIP_TABLED);
             return None;
         }

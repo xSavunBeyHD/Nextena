@@ -3933,8 +3933,38 @@ fn bump_remap_epoch() {
     REMAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+/// Stamps every 64 KiB page in `[at, at + len)` into [`JOURNAL`] as wholly
+/// written at a fresh timestamp so no `Shadow` copy that sampled unmapped zeros
+/// during an unmap->remap gap can stay stale once new physical pages arrive.
+fn note_remapped_writes(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let first = at / PAGE;
+    let last = at.saturating_add(len).div_ceil(PAGE);
+    if first >= last {
+        return;
+    }
+    if port_journal() {
+        let j = journal();
+        let mut held = j.notes.hold(shards_of(first, last), true);
+        let now = next_asking();
+        for page in first..last {
+            held.note(page, WHOLE, now);
+        }
+        port7_count(P7_SHARED_NOTES, 1);
+    } else {
+        let mut j = journal_mut();
+        let now = next_asking();
+        for page in first..last {
+            j.notes.note(page, WHOLE, now);
+        }
+    }
+}
+
 pub fn title_memory_remapped(at: usize, len: usize) {
     bump_remap_epoch();
+    note_remapped_writes(at, len);
     crate::host::card_steps::invalidate_mapped_range(at, len);
     crate::shadow::title_memory_invalidated(at as u64, len as u64);
     forget_holes(at, len);

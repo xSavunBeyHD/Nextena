@@ -2978,18 +2978,19 @@ impl HostHeap {
     /// `shadow::in_place_let_go` (so the next `mirror()` re-makes both the
     /// descriptor slot and its raw twin onto the new live buffer instead of
     /// pointing at dead physical pages). Passing `None` conservatively
-    /// invalidates all buffer slots.
-    pub(crate) fn invalidate_buffer_slots_for(&self, dead_resources: Option<&[usize]>) -> usize {
+    /// invalidates all buffer slots. Returns the exact invalidated slot indices
+    /// so `BufferSweep` can evict only affected slots without a full rescan.
+    pub(crate) fn invalidate_buffer_slots_for(&self, dead_resources: Option<&[usize]>) -> Vec<u32> {
         use std::sync::atomic::Ordering::Acquire;
         if self.sampler {
-            return 0;
+            return Vec::new();
         }
         if let Some(dead) = dead_resources
             && dead.is_empty()
         {
-            return 0;
+            return Vec::new();
         }
-        let mut invalidated = 0usize;
+        let mut invalidated = Vec::new();
         for slot in self.buffers.all(u64::MAX) {
             let idx = slot as usize;
             if let Some(dead) = dead_resources {
@@ -3009,10 +3010,36 @@ impl HostHeap {
                 self.quick_is(slot, 0);
                 self.made.set(slot, 0);
                 self.changed.put(slot);
-                invalidated += 1;
+                invalidated.push(slot);
             }
         }
         invalidated
+    }
+
+    /// Forces the given title buffer slots to re-mirror on the next pass (used
+    /// when newly mapped pages arrive after an unmap->remap gap).
+    pub(crate) fn force_remake_slots(&self, slots: &[u32]) {
+        if self.sampler {
+            return;
+        }
+        for &slot in slots {
+            if slot >= self.count {
+                continue;
+            }
+            let _held = self.made.lock(slot);
+            self.quick_is(slot, 0);
+            self.made.set(slot, 0);
+            self.changed.put(slot);
+        }
+    }
+
+    /// Lock-free check whether title slot `index` currently keeps no host
+    /// resource (e.g. made null while its title memory was temporarily unmapped).
+    #[inline]
+    pub(crate) fn kept_raw_is_null(&self, index: u32) -> bool {
+        self.kept_raw
+            .get(index as usize)
+            .is_some_and(|a| a.load(std::sync::atomic::Ordering::Acquire) == 0)
     }
 
     /// Records what title slot `index` now holds for shaders that pick

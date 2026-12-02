@@ -1957,15 +1957,26 @@ fn room_now(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
+            let pool_free = crate::pool::texture_room();
+            let real_used = used.saturating_sub(pool_free);
             let margin = vram_margin_bytes();
-            if over_vram_line(budget, used, margin) > 0 {
+            // If pre-allocated texture pool blocks already hold >= 64 MiB of
+            // reusable free space and live VRAM (excluding those empty pool
+            // holes) is below the safety margin line, allow uploads to fill the
+            // already-allocated pool space at zero extra DXGI VRAM cost.
+            // `pool::budget_tick` (`drain_sparse`) prevents growing new blocks
+            // past the margin line.
+            if pool_free >= (64 << 20) && over_vram_line(budget, real_used, margin) == 0 {
+                return true;
+            }
+            if over_vram_line(budget, real_used, margin) > 0 {
                 return false;
             }
             // While the PC's memory is short, windows of title memory come
             // first: textures stop three points earlier, so the card keeps
             // room for them (`crate::shadow::ram_tight`).
             let percent = if crate::shadow::ram_tight() { room_percent().saturating_sub(3) } else { room_percent() };
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            real_used + crate::shadow::card_room_kept() + targets_room_kept()
                 < budget / 100 * percent
         }
         None => filled < WITHOUT_BUDGET,
