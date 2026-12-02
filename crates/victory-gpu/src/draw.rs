@@ -3471,14 +3471,15 @@ impl State {
                         {
                             static REDUCED: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
                             let bytes = (there.map_or(0, |b| b as u64) >> (2 * levels)).max(1);
-                            let pool_free = crate::pool::texture_room();
+                            let aligned_bytes = bytes.next_multiple_of(64 << 10);
+                            let pool_free = crate::pool::texture_contiguous_room();
                             let mut s = REDUCED.lock().unwrap_or_else(|e| e.into_inner());
                             if s.0 != frame {
                                 *s = (frame, 0);
                             }
                             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                             let ok = s.1 + bytes <= 32 << 20
-                                && crate::resource::pressure_budget_ok(memory, pool_free, bytes)
+                                && crate::resource::pressure_budget_ok(memory, pool_free, aligned_bytes)
                                 && crate::resource::texture_at(address, &resource)
                                     .is_some_and(|t| crate::resource::made_copy(t).is_none());
                             if ok {
@@ -3513,13 +3514,14 @@ impl State {
                         {
                             static SMALL: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
                             let bytes = there.map_or(0, |b| b as u64).max(1);
-                            let pool_free = crate::pool::texture_room();
+                            let aligned_bytes = bytes.next_multiple_of(64 << 10);
+                            let pool_free = crate::pool::texture_contiguous_room();
                             let mut s = SMALL.lock().unwrap_or_else(|e| e.into_inner());
                             if s.0 != frame {
                                 *s = (frame, 0);
                             }
                             let ok = s.1 + bytes <= SMALL_BUDGET
-                                && crate::resource::pressure_budget_ok(memory, pool_free, bytes);
+                                && crate::resource::pressure_budget_ok(memory, pool_free, aligned_bytes);
                             if ok {
                                 s.1 += bytes;
                             }
@@ -3538,11 +3540,17 @@ impl State {
                         {
                             static UI_BUDGET: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
                             let bytes = there.map_or(0, |b| b as u64).max(1);
+                            let aligned_bytes = bytes.next_multiple_of(64 << 10);
+                            let pool_free = crate::pool::texture_contiguous_room();
                             let mut s = UI_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
                             if s.0 != frame {
                                 *s = (frame, 0);
                             }
-                            let ok = s.1 + bytes <= 8 << 20;
+                            let vram_ok = pool_free >= aligned_bytes
+                                || memory.is_none_or(|[budget, used, ..]| {
+                                    budget == 0 || used.saturating_add(aligned_bytes) < budget.saturating_add(64 << 20)
+                                });
+                            let ok = s.1 + bytes <= 8 << 20 && vram_ok;
                             if ok {
                                 s.1 += bytes;
                             }

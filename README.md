@@ -1,4 +1,4 @@
-# Nextena (v0.5.5)
+# Nextena (v0.5.6)
 
 An AMD Radeon & mid-range PC focused fork of the **VIctory** Xbox Series (Scarlett) D3D12 compatibility layer (built on `eikkapine/victory-amd`), engineered for **8 GB VRAM GPUs**, **16 GB RAM hosts**, and **HDD + NVMe hybrid storage**.
 
@@ -153,6 +153,7 @@ All switches can be set in the environment or in `victory.ini` under `Extra=KEY=
 
 ## Changelog
 
+- **v0.5.6:** Fixed texture-pool fragmentation bypass in `pressure_budget_ok` via `pool::texture_contiguous_room` (prevents silent 16 MiB `CreateHeap` allocations past 100% VRAM budget), added 64 KiB placement alignment + `screen_art` VRAM headroom guard, doubled `let_go_idle` pressured sweep throughput (`32,768` window / `750 ms` cooldown), and tuned 8 GB defaults (`384 MB` margin, `82%` room / `58%` keep) to eliminate WDDM PCIe `copying back` stalls.
 - **v0.5.5:** Guarded pressure uploads with `pressure_budget_ok` to prevent 8.5 GB VRAM overflow on 8 GB GPUs; added `Nextena_Launcher.ps1` & `Nextena_Manager.ps1` with uncapped (`0`) texture mode, fast eviction/pre-upload tuning, and fixed `UpscaleQuality`/`FrameGen`/`RayTracing` forwarding.
 - **v0.5.4:** Admitted `Texture2DArray <= 8 MiB` under VRAM pressure to prevent black asphalt/road surfaces.
 - **v0.5.3:** Widened reduced & non-2D vehicle/decal pressure budgets to eliminate black car patches.

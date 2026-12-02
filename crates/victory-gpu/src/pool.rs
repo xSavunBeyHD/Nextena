@@ -255,6 +255,10 @@ impl Ranges {
     fn whole(&self, size: u64) -> bool {
         self.0.get(&0) == Some(&size)
     }
+
+    fn max_contiguous(&self) -> u64 {
+        self.0.values().copied().max().unwrap_or(0)
+    }
 }
 
 /// A part of a block.
@@ -546,6 +550,20 @@ impl<B: Clone> Pool<B> {
         self.rested(now);
         self.blocks() as u64 * self.block_bytes() - self.unavailable
     }
+
+    fn max_contiguous_bytes(&mut self, now: u64, spares: usize) -> u64 {
+        self.rested(now);
+        let block_bytes = self.block_bytes();
+        let max_piece = if spares == 0 { block_bytes / 2 } else { block_bytes };
+        let best = self
+            .blocks
+            .iter()
+            .flatten()
+            .map(|b| b.free.max_contiguous())
+            .max()
+            .unwrap_or(0);
+        best.min(max_piece)
+    }
 }
 
 /// A mapped upload buffer's memory.
@@ -566,6 +584,14 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 /// contiguous allocation of that size fits.
 pub(crate) fn texture_room() -> u64 {
     lock(&TEXTURES).reusable_bytes(now())
+}
+
+/// Largest contiguous free span in any existing texture pool block (capped at
+/// what `take_ripe` can actually place without growing a new block or spilling
+/// to `CreateCommittedResource`).
+pub(crate) fn texture_contiguous_room() -> u64 {
+    let spares = SPARES.load(Ordering::Relaxed);
+    lock(&TEXTURES).max_contiguous_bytes(now(), spares)
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -1344,5 +1370,27 @@ mod tests {
         assert_eq!(pool.reusable_bytes(REST), BLOCK_16);
         pool.reclaim(REST, 0, true);
         assert_eq!(pool.blocks(), 0);
+    }
+
+    #[test]
+    fn max_contiguous_bytes_ignores_fragmented_sum_and_respects_half_block_cap() {
+        const BLOCK_16: u64 = 16 << 20;
+        const MIB: u64 = 1 << 20;
+        let mut pool = Pool::with_block_bytes(0, REST, BLOCK_16);
+        // Occupy 13 MiB in block 0 (3 MiB contiguous free) and 13 MiB in block 1 (3 MiB contiguous free).
+        // Aggregate reusable_bytes is 6 MiB, but largest contiguous allocation is only 3 MiB.
+        let (_p0, _, _) = pool.take(8 * MIB, 65536, 0, || Some(1u64)).unwrap();
+        let (_p1, _, _) = pool.take(5 * MIB, 65536, 0, || Some(2u64)).unwrap();
+        let (_p2, _, _) = pool.take(8 * MIB, 65536, 0, || Some(3u64)).unwrap();
+        let (_p3, _, _) = pool.take(5 * MIB, 65536, 0, || Some(4u64)).unwrap();
+        assert_eq!(pool.reusable_bytes(0), 6 * MIB);
+        assert_eq!(pool.max_contiguous_bytes(0, 0), 3 * MIB);
+
+        // A free 16 MiB block when spares == 0 still caps single placed allocations at 8 MiB.
+        let mut empty_pool = Pool::with_block_bytes(1, REST, BLOCK_16);
+        let (p_tmp, _, _) = empty_pool.take(MIB, 65536, 0, || Some(10u64)).unwrap();
+        empty_pool.give(p_tmp, 0);
+        assert_eq!(empty_pool.max_contiguous_bytes(REST, 0), BLOCK_16 / 2);
+        assert_eq!(empty_pool.max_contiguous_bytes(REST, 1), BLOCK_16);
     }
 }

@@ -2438,9 +2438,9 @@ pub(crate) fn let_go_idle() {
     };
     // Bounded pressured sweep (from commit 6430d57): eliminates 850+ ms
     // full-table eviction spikes over 100k+ resident bound-slot textures.
-    const EMPTY_PRESSURE_SWEEP_COOLDOWN_MS: u64 = 2_000;
-    const PRESSURE_SWEEP_WINDOW: usize = 16_384;
-    const PRESSURE_MAX_LOCK_CHECKS: usize = 2_048;
+    const EMPTY_PRESSURE_SWEEP_COOLDOWN_MS: u64 = 750;
+    const PRESSURE_SWEEP_WINDOW: usize = 32_768;
+    const PRESSURE_MAX_LOCK_CHECKS: usize = 4_096;
     const MIN_PRESSURE_SWEEP_PROGRESS_BYTES: u64 = 4 << 20;
     static PRESSURE_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static PRESSURE_STREAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
