@@ -3488,18 +3488,26 @@ impl State {
                         _ => false,
                     }
                 };
-                // Guaranteed small/medium non-2D & decal pass (Texture2DArray,
-                // TextureCube, Texture3D, vehicle damage/dirt/decal layers
-                // <= 1 MiB, capped at 16 MiB/frame) so vehicle body panels,
-                // reflection probes, and decal masks never turn pitch-black
-                // under VRAM pressure.
+                // Guaranteed non-2D & road/terrain array pass:
+                // - Any non-2D texture <= 1 MiB (probes, LUTs, vehicle decals)
+                // - Any Texture2DArray (desc[1] == 5, road/asphalt/terrain splat
+                //   layers) <= 8 MiB
+                // capped at 24 MiB/frame so asphalt roads and terrain never stay
+                // pitch-black (`refused_no_room`) under VRAM pressure.
                 let small_non2d = !has_its_texture && !already_resident && !swaps && !reduced && {
                     const SMALL_MAX: u64 = 1 << 20;
-                    const SMALL_BUDGET: u64 = 16 << 20;
+                    const ARRAY_MAX: u64 = 8 << 20;
+                    const TEXTURE_2D_ARRAY_VIEW: u32 = 5;
+                    const SMALL_BUDGET: u64 = 24 << 20;
                     let levels = crate::resource::pressure_levels();
                     match heap.handle(index).and_then(crate::descriptor::view) {
-                        Some(View::Placed(false, resource, _))
-                            if levels > 0 && resource[0] != 1 && there.is_some_and(|b| (b as u64) <= SMALL_MAX) =>
+                        Some(View::Placed(false, resource, desc))
+                            if levels > 0
+                                && resource[0] != 1
+                                && there.is_some_and(|b| {
+                                    let b = b as u64;
+                                    b <= SMALL_MAX || (desc[1] == TEXTURE_2D_ARRAY_VIEW && b <= ARRAY_MAX)
+                                }) =>
                         {
                             static SMALL: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
                             let bytes = there.map_or(0, |b| b as u64).max(1);
