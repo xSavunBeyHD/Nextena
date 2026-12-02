@@ -31,9 +31,31 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 /// Least bytes of the smaller levels a key is made of.
 pub(crate) const MIN_PREFIX: u64 = 32 << 10;
-/// Bytes of levels kept in memory at most (the rest is read from the folder
-/// when asked).
-const KEPT: u64 = 4 << 30;
+
+/// Bytes of levels kept in RAM at most (the rest is read from the folder when
+/// asked): `VICTORY_TEXTURE_STORE_RAM_MB` (64..=8192 MiB), or auto-scaled by
+/// host RAM (`384 MiB` on `<= 20 GiB` PCs so 16 GB hosts never OOM; `2048 MiB`
+/// on `> 20 GiB` PCs).
+fn kept_ram_limit_for(override_mb: Option<u64>, total_ram_bytes: Option<u64>) -> u64 {
+    if let Some(mb) = override_mb {
+        return mb.clamp(64, 8192) << 20;
+    }
+    const TWENTY_GIB: u64 = 20 << 30;
+    match total_ram_bytes {
+        Some(ram) if ram > 0 && ram <= TWENTY_GIB => 384 << 20,
+        _ => 2048 << 20,
+    }
+}
+
+fn kept_ram_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let ov = std::env::var("VICTORY_TEXTURE_STORE_RAM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        kept_ram_limit_for(ov, crate::residency::host_ram_bytes())
+    })
+}
 
 /// A texture's shape: width, height, format, levels.
 pub(crate) type Shape = [u32; 4];
@@ -225,7 +247,7 @@ fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)
             index.insert(*k, *e);
         }
     }
-    if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= KEPT {
+    if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= kept_ram_limit() {
         store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
         store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(blob, bytes.clone());
     }
@@ -250,7 +272,7 @@ pub(crate) fn find(shape: Shape, level: u32, smaller: &[u8]) -> Option<Arc<Vec<u
         None => {
             let bytes = Arc::new(std::fs::read(store.folder.join(format!("{:032x}.lv", entry.blob))).ok()?);
             STATS[4].fetch_add(1, Relaxed);
-            if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= KEPT {
+            if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= kept_ram_limit() {
                 store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
                 store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(entry.blob, bytes.clone());
             }
@@ -290,5 +312,15 @@ mod tests {
         assert_eq!(k, key);
         assert_eq!((e.blob, e.levels), (entry.blob, entry.levels));
         assert!(parse_line("1 2 3").is_none());
+    }
+
+    #[test]
+    fn ram_limit_scales_safely_for_16gb_hosts() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(kept_ram_limit_for(None, Some(16 * GIB)), 384 * MIB);
+        assert_eq!(kept_ram_limit_for(None, Some(32 * GIB)), 2048 * MIB);
+        assert_eq!(kept_ram_limit_for(Some(512), Some(16 * GIB)), 512 * MIB);
+        assert_eq!(kept_ram_limit_for(Some(10), Some(16 * GIB)), 64 * MIB);
     }
 }

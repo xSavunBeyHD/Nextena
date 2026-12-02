@@ -3165,10 +3165,10 @@ impl State {
         let mut refused = 0;
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`), and reduced-mip textures are woken smoothly
-        // (up to 32 per pass) to upgrade back to full sharpness.
+        // (up to 128 per pass) to upgrade back to full sharpness quickly.
         if room {
             host.texture_slots_room(frame);
-            host.texture_slots_upgrade_reduced(frame, 32);
+            host.texture_slots_upgrade_reduced(frame, 128);
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
