@@ -105,6 +105,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
         let staging_limit = staging_spares(limit, host_pressure, crate::residency::critical_commit());
         pool.reclaim(tick, staging_limit, true);
     }
+    if park_on() && let Ok(mut pool) = PARKED.try_lock() {
+        let park_limit = if host_pressure || crate::residency::critical_commit() { 0 } else { 1 };
+        pool.reclaim(tick, park_limit, true);
+    }
 }
 
 fn staging_spares(limit: usize, host_pressure: bool, critical_commit: bool) -> usize {
@@ -464,6 +468,42 @@ impl<B: Clone> Pool<B> {
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
+    /// Same as [`take_ripe`], but only allocates from an existing free hole in
+    /// already-allocated blocks — never calls `grow()`.
+    fn take_existing(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Option<(Piece, B, bool)> {
+        let block_bytes = self.block_bytes();
+        if len == 0 || len > if ripe.ahead > 0 { block_bytes } else { block_bytes / 2 } {
+            return None;
+        }
+        self.rested(now);
+        let mut candidates: Vec<(bool, u64, usize)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let b = b.as_ref()?;
+                (ripe.is(b) && b.free_bytes >= len).then_some((b.free.whole(block_bytes), b.free_bytes, i))
+            })
+            .collect();
+        candidates.sort_unstable();
+        let mut found = None;
+        for (_, _, i) in candidates {
+            if let Some(block) = self.blocks[i].as_mut()
+                && let Some(start) = block.free.take_best_fit(len, align)
+            {
+                block.free_bytes -= len;
+                found = Some((i, start));
+                break;
+            }
+        }
+        let (i, start) = found?;
+        self.unavailable += len;
+        let block = self.blocks[i].as_mut()?;
+        let again = start < block.used_to;
+        block.used_to = block.used_to.max(start + len);
+        Some((Piece { block: i, start, len }, block.memory.clone(), again))
+    }
+
     /// A new block from `make`, unless one was refused less than 500 ms ago
     /// (codec-d/cool_fox 08e4574d: a refused block is not asked for
     /// again for each small texture; the blocks there are still used).
@@ -573,7 +613,114 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new_textures(SPARE_KEPT));
+static PARKED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new_textures(1));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_rest(STAGING_KEPT, STAGING_REST));
+
+/// Counters for L0 parked textures (`VICTORY_TEX_PARK=1`):
+/// `[made_count, made_bytes, blocks_created]`.
+pub(crate) static PARK_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether textures that do not fit in local VRAM are parked whole at full
+/// original resolution in D3D12 `MEMORY_POOL_L0` system RAM (`VICTORY_TEX_PARK=1`;
+/// off by default). Adapted from Darner's `DARNER_TEX_PARK` design.
+pub(crate) fn park_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TEX_PARK").is_some_and(|v| v != "0" && !v.is_empty());
+        if on {
+            tracing::info!(
+                max_mb = park_max_bytes() >> 20,
+                "L0 parked textures active (VICTORY_TEX_PARK=1): full-res overflow textures placed in system RAM"
+            );
+        }
+        on
+    })
+}
+
+fn park_max_bytes_for(override_mb: Option<u64>, total_ram_bytes: Option<u64>) -> u64 {
+    if let Some(mb) = override_mb {
+        return mb.clamp(256, 16384) << 20;
+    }
+    const TWENTY_GIB: u64 = 20 << 30;
+    match total_ram_bytes {
+        Some(ram) if ram > 0 && ram <= TWENTY_GIB => 2560 << 20,
+        _ => 4096 << 20,
+    }
+}
+
+pub(crate) fn park_max_bytes() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let ov = std::env::var("VICTORY_TEX_PARK_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        park_max_bytes_for(ov, crate::residency::host_ram_bytes())
+    })
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn park_can_grow_for(
+    memory: Option<[u64; 4]>,
+    parked_blocks_bytes: u64,
+    block_bytes: u64,
+    max_park_bytes: u64,
+    host_pressure: bool,
+    critical_commit: bool,
+) -> bool {
+    if host_pressure || critical_commit {
+        return false;
+    }
+    if parked_blocks_bytes.saturating_add(block_bytes) > max_park_bytes {
+        return false;
+    }
+    if let Some([_, _, shared_budget, shared_used]) = memory
+        && shared_budget > 0
+    {
+        let keep_free = (shared_budget / 4).clamp(1536 << 20, 3072 << 20).min(shared_budget / 2);
+        let cap = shared_budget.saturating_sub(keep_free);
+        if shared_used.saturating_add(block_bytes) > cap {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `VICTORY_TEX_PARK=1` can safely admit a full-res texture of `bytes`
+/// either into an existing L0 parked hole or by growing a new L0 parked block.
+pub(crate) fn park_has_room(memory: Option<[u64; 4]>, bytes: u64) -> bool {
+    if !park_on() {
+        return false;
+    }
+    let block_bytes = texture_block_bytes();
+    if bytes > block_bytes {
+        return false;
+    }
+    let (contig, parked_bytes) = {
+        let mut p = lock(&PARKED);
+        let c = p.max_contiguous_bytes(now(), 1);
+        let b = p.blocks() as u64 * block_bytes;
+        (c, b)
+    };
+    if contig >= bytes {
+        return true;
+    }
+    park_can_grow_for(
+        memory,
+        parked_bytes,
+        block_bytes,
+        park_max_bytes(),
+        crate::residency::pressured(),
+        crate::residency::critical_commit(),
+    )
+}
+
+/// Total MiB held in L0 parked texture blocks.
+pub(crate) fn park_memory_mb() -> u64 {
+    if !park_on() {
+        return 0;
+    }
+    lock(&PARKED).blocks() as u64 * (texture_block_bytes() >> 20)
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -714,6 +861,7 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    parked: bool,
 }
 
 struct Methods([*const (); 3]);
@@ -750,7 +898,8 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            lock(&TEXTURES).give(gone.piece, now());
+            let pool = if gone.parked { &PARKED } else { &TEXTURES };
+            lock(pool).give(gone.piece, now());
         }
         left
     }
@@ -913,9 +1062,9 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, parked: bool) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, parked }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -957,35 +1106,92 @@ pub(crate) unsafe fn texture(
         return None;
     }
     let block_bytes = texture_block_bytes();
+    let park_active = park_on();
+    let vram_full = park_active && crate::host::host().and_then(|h| h.video_memory()).is_some_and(|[budget, used, ..]| {
+        budget > 0 && (used >= budget || crate::resource::over_vram_line(budget, used, crate::resource::vram_margin_bytes()) > 0)
+    });
+    let mut is_parked = false;
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: block_bytes,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
+    let (piece, heap, again) = if vram_full {
+        // VRAM is at/above the safety margin: reuse an existing card hole if one fits
+        // (0 new VRAM), otherwise park whole at full original resolution in L0 system RAM.
+        if let Some(hit) = lock(&TEXTURES).take_existing(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now()) {
+            hit
+        } else {
+            let memory = crate::host::host().and_then(|h| h.video_memory());
+            let max_park = park_max_bytes();
+            let host_pressure = crate::residency::pressured();
+            let crit = crate::residency::critical_commit();
+            let mut p = lock(&PARKED);
+            let parked_bytes = p.blocks() as u64 * block_bytes;
+            let can_grow = park_can_grow_for(memory, parked_bytes, block_bytes, max_park, host_pressure, crit);
+            let park_ripe = Ripe { started: crate::host::submissions().0, finished: crate::host::submissions().1, ahead: 1 };
+            let got = p.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), park_ripe, || {
+                if !can_grow {
+                    return None;
+                }
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: block_bytes,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_CUSTOM,
+                        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+                        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                        CreationNodeMask: 0,
+                        VisibleNodeMask: 0,
+                    },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+                };
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: plain creation of L0 system-RAM GPU-sampleable texture heap.
+                if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                    crate::residency::allocation_error(&e);
+                    tracing::warn!(error = %e, "no L0 parked block of texture memory");
+                }
+                if let Some(h) = &heap {
+                    if let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device)) {
+                        tracing::warn!(error = %e, "an L0 parked block of texture memory is not resident");
+                        return None;
+                    }
+                    PARK_STATS[2].fetch_add(1, Ordering::Relaxed);
+                }
+                heap
+            })?;
+            is_parked = true;
+            PARK_STATS[0].fetch_add(1, Ordering::Relaxed);
+            PARK_STATS[1].fetch_add(info.SizeInBytes, Ordering::Relaxed);
+            got
         }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
-        }
-        heap
-    })?;
+    } else {
+        lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: block_bytes,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, "no block of texture memory");
+            }
+            if let Some(h) = &heap
+                && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+            {
+                tracing::warn!(error = %e, "a block of texture memory is not resident");
+                return None;
+            }
+            heap
+        })?
+    };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
-            give_back_with(&made, piece);
+            give_back_with(&made, piece, is_parked);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
@@ -1392,5 +1598,22 @@ mod tests {
         empty_pool.give(p_tmp, 0);
         assert_eq!(empty_pool.max_contiguous_bytes(REST, 0), BLOCK_16 / 2);
         assert_eq!(empty_pool.max_contiguous_bytes(REST, 1), BLOCK_16);
+    }
+
+    #[test]
+    fn park_limits_and_shared_headroom_guards() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(park_max_bytes_for(None, Some(16 * GIB)), 2560 * MIB);
+        assert_eq!(park_max_bytes_for(None, Some(32 * GIB)), 4096 * MIB);
+        assert_eq!(park_max_bytes_for(Some(3072), Some(16 * GIB)), 3072 * MIB);
+        // Shared budget 7400 MiB -> keep_free = 1850 MiB -> cap = 5550 MiB.
+        let ok_mem = Some([7000 * MIB, 6900 * MIB, 7400 * MIB, 4000 * MIB]);
+        let full_shared = Some([7000 * MIB, 6900 * MIB, 7400 * MIB, 5600 * MIB]);
+        assert!(park_can_grow_for(ok_mem, 1024 * MIB, 16 * MIB, 2560 * MIB, false, false));
+        assert!(!park_can_grow_for(ok_mem, 2560 * MIB, 16 * MIB, 2560 * MIB, false, false));
+        assert!(!park_can_grow_for(full_shared, 1024 * MIB, 16 * MIB, 2560 * MIB, false, false));
+        assert!(!park_can_grow_for(ok_mem, 1024 * MIB, 16 * MIB, 2560 * MIB, true, false));
+        assert!(!park_can_grow_for(ok_mem, 1024 * MIB, 16 * MIB, 2560 * MIB, false, true));
     }
 }

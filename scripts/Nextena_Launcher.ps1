@@ -190,7 +190,7 @@ $fontBtnBig = New-Object System.Drawing.Font("Segoe UI", 11.5, [System.Drawing.F
 $fontBtn    = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "Nextena Launcher v0.6.1"
+$form.Text = "Nextena Launcher v0.7.0"
 $form.Size = New-Object System.Drawing.Size(760, 690)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedSingle"
@@ -238,7 +238,7 @@ function New-Button($text, $x, $y, $w, $h, $bg, $fg, $font) {
 
 # Header
 $form.Controls.Add((New-Label "NEXTENA LAUNCHER" 20 14 260 30 $fontTitle $cAccent))
-$form.Controls.Add((New-Label "v0.6.1  |  DirectStorage Coalescing  |  Zero-Black  |  Async TexVault" 280 23 450 20 $fontSub $cMuted))
+$form.Controls.Add((New-Label "v0.7.0  |  L0 Parked Textures  |  DirectStorage  |  Async TexVault" 280 23 450 20 $fontSub $cMuted))
 $hwText = "$($hw.CpuName) ($($hw.Threads)T)  •  $($hw.RamGB) GB RAM  •  $($hw.GpuName) (~$($hw.VramGB) GB)  •  $($hw.Drive) ($($hw.Media))"
 $form.Controls.Add((New-Label $hwText 22 48 700 20 $fontSub $cMuted))
 
@@ -383,9 +383,11 @@ $SaveAll = {
     $extra["VICTORY_CARD_BUFFERS_MIN_KB"] = "512"
     $extra["VICTORY_CARD_BUFFERS_MB"]     = if ($hw.VramGB -le 9.5) { "560" } elseif ($hw.VramGB -le 13.5) { "896" } else { "1536" }
     $extra["VICTORY_CARD_WINDOWS_MB"]     = if ($hw.VramGB -le 9.5) { "128" } else { "384" }
-    $extra["VICTORY_VRAM_MARGIN_MB"]      = if ($hw.VramGB -le 9.5) { "384" } else { "384" }
+    $extra["VICTORY_VRAM_MARGIN_MB"]      = if ($hw.VramGB -le 9.5) { "512" } else { "384" }
     $extra["VICTORY_TEXTURE_ROOM_PERCENT"]= if ($hw.VramGB -le 9.5) { "82" } else { "92" }
     $extra["VICTORY_TEXTURE_KEEP_PERCENT"]= if ($hw.VramGB -le 9.5) { "58" } else { "75" }
+    $extra["VICTORY_TEX_PARK"]            = "1"
+    $extra["VICTORY_TEX_PARK_MAX_MB"]     = if ($hw.RamGB -le 20) { "2560" } else { "4096" }
     $extra["VICTORY_FILE_PHYSICAL"]       = "0"
 
     if ($chkTexStore.Checked) {
@@ -403,7 +405,7 @@ $SaveAll = {
 }
 
 # Bottom Action Buttons
-$btnPlay = New-Button "OYUNU BASLAT  (NEXTENA v0.6.1)" 20 584 295 46 $cAccent $cBg $fontBtnBig
+$btnPlay = New-Button "OYUNU BASLAT  (NEXTENA v0.7.0)" 20 584 295 46 $cAccent $cBg $fontBtnBig
 $btnPlay.Add_Click({
     & $SaveAll
     $rt = Build-RuntimeEnv $ini $extra $hw
@@ -455,7 +457,7 @@ $btnPlay.Add_Click({
     }
     if ($exitedEarly) {
         $btnPlay.Enabled = $true
-        $btnPlay.Text = "OYUNU BASLAT  (NEXTENA v0.6.1)"
+        $btnPlay.Text = "OYUNU BASLAT  (NEXTENA v0.7.0)"
         $errTail = if (Test-Path $logFile) {
             (Get-Content $logFile -Tail 15 | Out-String).Trim()
         } else {

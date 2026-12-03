@@ -3456,13 +3456,36 @@ impl State {
                     }
                     ok
                 };
+                // L0 Parked Textures (`VICTORY_TEX_PARK=1`): when VRAM is full, admit the
+                // texture WHOLE at 100% original resolution into D3D12 `MEMORY_POOL_L0`
+                // system RAM (never blurred/reduced, never black) up to 48 MiB/frame.
+                let parked = !has_its_texture && !already_resident && !swaps && crate::pool::park_on() && {
+                    match heap.handle(index).and_then(crate::descriptor::view) {
+                        Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
+                            static PARKED_FRAME: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
+                            let bytes = there.map_or(0, |b| b as u64).max(1);
+                            let aligned_bytes = bytes.next_multiple_of(64 << 10);
+                            let mut s = PARKED_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+                            if s.0 != frame {
+                                *s = (frame, 0);
+                            }
+                            let ok = s.1 + bytes <= 48 << 20
+                                && crate::pool::park_has_room(memory, aligned_bytes);
+                            if ok {
+                                s.1 += bytes;
+                            }
+                            ok
+                        }
+                        _ => false,
+                    }
+                };
                 // Or, a first upload, made without its largest level or two:
                 // a quarter or a sixteenth of the bytes, blurry instead of
                 // black until the card has room (`VICTORY_PRESSURE_LEVELS`;
                 // `resource::want_level` gives the levels back). Guarded by
                 // `pressure_budget_ok` so it reuses free pool blocks or stays
                 // under the DXGI budget and never overflows 8 GB VRAM.
-                let reduced = !has_its_texture && !already_resident && !swaps && {
+                let reduced = !has_its_texture && !already_resident && !swaps && !parked && {
                     const TEXTURE_2D_VIEW: u32 = 4;
                     let levels = crate::resource::pressure_levels();
                     match heap.handle(index).and_then(crate::descriptor::view) {
@@ -3497,7 +3520,7 @@ impl State {
                 //   layers) <= 4 MiB
                 // capped at 8 MiB/frame and guarded by `pressure_budget_ok` so
                 // asphalt roads & vehicle decals load without overflowing VRAM.
-                let small_non2d = !has_its_texture && !already_resident && !swaps && !reduced && {
+                let small_non2d = !has_its_texture && !already_resident && !swaps && !parked && !reduced && {
                     const SMALL_MAX: u64 = 512 << 10;
                     const ARRAY_MAX: u64 = 4 << 20;
                     const TEXTURE_2D_ARRAY_VIEW: u32 = 5;
@@ -3533,7 +3556,7 @@ impl State {
                 // Always allow small UI / Pause Map / HUD screen-art textures
                 // through even when VRAM is temporarily full (capped at 8 MiB/frame)
                 // so menus and the pause map never get stuck on a blank blurry screen.
-                let screen_art = !has_its_texture && !already_resident && !swaps && !reduced && !small_non2d && {
+                let screen_art = !has_its_texture && !already_resident && !swaps && !parked && !reduced && !small_non2d && {
                     match heap.handle(index).and_then(crate::descriptor::view) {
                         Some(View::Placed(false, resource, _))
                             if resource[0] != 1 && crate::resource::is_screen_art_raw(&resource) =>
@@ -3559,7 +3582,7 @@ impl State {
                         _ => false,
                     }
                 };
-                if !has_its_texture && !already_resident && !swaps && !reduced && !small_non2d && !screen_art {
+                if !has_its_texture && !already_resident && !swaps && !parked && !reduced && !small_non2d && !screen_art {
                     refused += 1;
                     crate::descriptor::host::TEX_HEALTH[4].fetch_add(1, Ordering::Relaxed);
                     if full_card_pass() {

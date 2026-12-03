@@ -1,4 +1,4 @@
-# Nextena (v0.6.1)
+# Nextena (v0.7.0)
 
 An AMD Radeon & mid-range PC focused fork of the **VIctory** Xbox Series (Scarlett) D3D12 compatibility layer (built on `eikkapine/victory-amd`), engineered for **8 GB VRAM GPUs**, **16 GB RAM hosts**, and **HDD + NVMe hybrid storage**.
 
@@ -106,6 +106,8 @@ All switches can be set in the environment or in `victory.ini` under `Extra=KEY=
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `VICTORY_TEXTURE_MAX` | `1024` (auto) | Max 2D texture dimension (`0` = uncapped original, `512`/`768`/`1024`/`2048`) |
+| `VICTORY_TEX_PARK` | `0` (`1` in launcher) | Park full-res overflow textures in D3D12 `MEMORY_POOL_L0` system RAM instead of downgrading to blurry mips when 8 GB VRAM fills |
+| `VICTORY_TEX_PARK_MAX_MB` | `2560` (16GB) / `4096` | Max MiB for L0 parked texture pool (`256`–`16384`, respects shared-GPU headroom & RAM pressure) |
 | `VICTORY_PRESSURE_LEVELS` | `2` | Mip levels skipped under VRAM pressure (`0` = off, `1` = sharp fallback, `2` = 8 GB balanced) |
 | `VICTORY_VRAM_MARGIN_MB` | `0` | Hard dedicated VRAM headroom below DXGI budget (e.g. `256`–`384` on 8 GB GPUs) |
 | `VICTORY_TEXTURE_ROOM_PERCENT` | auto | VRAM budget % ceiling for admitting new textures (`50`–`97`) |
@@ -156,6 +158,7 @@ All switches can be set in the environment or in `victory.ini` under `Extra=KEY=
 
 ## Changelog
 
+- **v0.7.0:** Added **L0 Parked Textures (`VICTORY_TEX_PARK=1`, `VICTORY_TEX_PARK_MAX_MB`)** adapted from Darner's `DARNER_TEX_PARK` architecture — when 8 GB VRAM reaches its `512 MB` safety margin, new textures are placed whole at 100% original resolution in D3D12 `MEMORY_POOL_L0` system RAM (`D3D12_HEAP_TYPE_CUSTOM`, GPU-sampleable) instead of turning blurry or black, with `park_tex_mb` telemetry in heartbeats and automatic shared-memory headroom guards.
 - **v0.6.1:** Fixed `resource::room_now()` subtracting fragmented `pool::texture_room()` from DXGI `used` (eliminates the `9+ GB` VRAM overflow and `0 given them back` mip-upgrade lockup on 8 GB GPUs); added pre-flight GPU Mesh Shader / missing-DLL checks and early-exit crash log popup in `Nextena_Launcher.ps1`.
 - **v0.6.0:** Added **Async Texture Vault (`texstore` v2)** — background startup thread pre-loads cached `.lv` texture blobs into RAM up to `VICTORY_TEXTURE_STORE_RAM_MB` (newest first, memory-pressure aware) for 0 ms disk/detile hits, plus a bounded FIFO `KeptCache` so newly visited districts stay hot in RAM.
 - **v0.5.6:** Fixed texture-pool fragmentation bypass in `pressure_budget_ok` via `pool::texture_contiguous_room` (prevents silent 16 MiB `CreateHeap` allocations past 100% VRAM budget), added 64 KiB placement alignment + `screen_art` VRAM headroom guard, doubled `let_go_idle` pressured sweep throughput (`32,768` window / `750 ms` cooldown), and tuned 8 GB defaults (`384 MB` margin, `82%` room / `58%` keep) to eliminate WDDM PCIe `copying back` stalls.

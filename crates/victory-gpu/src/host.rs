@@ -903,6 +903,7 @@ fn sweep() {
             shared_mb = s_used >> 20,
             shared_budget_mb = s_budget >> 20,
             pool_tex_mb = tex_mb,
+            park_tex_mb = crate::pool::park_memory_mb(),
             pool_staging_mb = stg_mb,
             shadow_live_mb = crate::shadow::live_span_bytes() >> 20,
             shared_copies_mb = ?crate::shadow::shared_census(),
