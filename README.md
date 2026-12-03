@@ -1,4 +1,4 @@
-# Nextena (v0.7.1)
+# Nextena (v0.7.2)
 
 An AMD Radeon & mid-range PC focused fork of the **VIctory** Xbox Series (Scarlett) D3D12 compatibility layer (built on `eikkapine/victory-amd`), engineered for **8 GB VRAM GPUs**, **16 GB RAM hosts**, and **HDD + NVMe hybrid storage**.
 
@@ -158,6 +158,7 @@ All switches can be set in the environment or in `victory.ini` under `Extra=KEY=
 
 ## Changelog
 
+- **v0.7.2:** Fixed black roads/buildings after L0 `PARKED` reached its `768 MB` 16 GB RAM cap by allowing `TEXTURES` pool placement while DXGI `used < budget` (only deferring via `ParkDeferred` when `used >= budget`).
 - **v0.7.1:** Fixed `0x80070057` prelude crash when `VICTORY_TEX_PARK=1` reached its L0 shared-RAM ceiling by introducing `PoolTexture::ParkDeferred` (prevents `CreateCommittedResource` storm fallback in `resource.rs`) and widened L0 shared-RAM headroom (`shared_budget / 6`, `1024 MiB` min keep-free).
 - **v0.7.0:** Added **L0 Parked Textures (`VICTORY_TEX_PARK=1`, `VICTORY_TEX_PARK_MAX_MB`)** adapted from Darner's `DARNER_TEX_PARK` architecture — when 8 GB VRAM reaches its `512 MB` safety margin, new textures are placed whole at 100% original resolution in D3D12 `MEMORY_POOL_L0` system RAM (`D3D12_HEAP_TYPE_CUSTOM`, GPU-sampleable) instead of turning blurry or black, with `park_tex_mb` telemetry in heartbeats and automatic shared-memory headroom guards.
 - **v0.6.1:** Fixed `resource::room_now()` subtracting fragmented `pool::texture_room()` from DXGI `used` (eliminates the `9+ GB` VRAM overflow and `0 given them back` mip-upgrade lockup on 8 GB GPUs); added pre-flight GPU Mesh Shader / missing-DLL checks and early-exit crash log popup in `Nextena_Launcher.ps1`.

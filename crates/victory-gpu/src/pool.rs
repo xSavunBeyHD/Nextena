@@ -1132,63 +1132,96 @@ pub(crate) unsafe fn texture_or_defer(
     }
     let block_bytes = texture_block_bytes();
     let park_active = park_on();
-    let vram_full = park_active && crate::host::host().and_then(|h| h.video_memory()).is_some_and(|[budget, used, ..]| {
-        budget > 0 && (used >= budget || crate::resource::over_vram_line(budget, used, crate::resource::vram_margin_bytes()) > 0)
+    let mem = crate::host::host().and_then(|h| h.video_memory());
+    let over_budget = mem.is_some_and(|[budget, used, ..]| budget > 0 && used >= budget);
+    let over_margin = mem.is_some_and(|[budget, used, ..]| {
+        budget > 0 && crate::resource::over_vram_line(budget, used, crate::resource::vram_margin_bytes()) > 0
     });
     let mut is_parked = false;
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = if vram_full {
-        // VRAM is at/above the safety margin: reuse an existing card hole if one fits
-        // (0 new VRAM), otherwise park whole at full original resolution in L0 system RAM.
+    let (piece, heap, again) = if park_active && (over_budget || over_margin) {
+        // VRAM is at/above the safety margin: reuse an existing card hole first (0 new VRAM),
+        // then try L0 system-RAM park. If L0 park is full, still allow card pool growth while
+        // `used < budget` so `reduced` / `small_non2d` road & house textures never turn black;
+        // only return `ParkDeferred` once `used >= budget`.
         if let Some(hit) = lock(&TEXTURES).take_existing(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now()) {
             hit
         } else {
-            let memory = crate::host::host().and_then(|h| h.video_memory());
             let max_park = park_max_bytes();
             let host_pressure = crate::residency::pressured();
             let crit = crate::residency::critical_commit();
-            let mut p = lock(&PARKED);
-            let parked_bytes = p.blocks() as u64 * block_bytes;
-            let can_grow = park_can_grow_for(memory, parked_bytes, block_bytes, max_park, host_pressure, crit);
-            let park_ripe = Ripe { started: crate::host::submissions().0, finished: crate::host::submissions().1, ahead: 1 };
-            let Some(got) = p.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), park_ripe, || {
-                if !can_grow {
-                    return None;
-                }
-                let desc = D3D12_HEAP_DESC {
-                    SizeInBytes: block_bytes,
-                    Properties: D3D12_HEAP_PROPERTIES {
-                        Type: D3D12_HEAP_TYPE_CUSTOM,
-                        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
-                        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                        CreationNodeMask: 0,
-                        VisibleNodeMask: 0,
-                    },
-                    Alignment: 0,
-                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-                };
-                let mut heap: Option<ID3D12Heap> = None;
-                // SAFETY: plain creation of L0 system-RAM GPU-sampleable texture heap.
-                if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-                    crate::residency::allocation_error(&e);
-                    tracing::warn!(error = %e, "no L0 parked block of texture memory");
-                }
-                if let Some(h) = &heap {
-                    if let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device)) {
-                        tracing::warn!(error = %e, "an L0 parked block of texture memory is not resident");
+            let parked_hit = {
+                let mut p = lock(&PARKED);
+                let parked_bytes = p.blocks() as u64 * block_bytes;
+                let can_grow = park_can_grow_for(mem, parked_bytes, block_bytes, max_park, host_pressure, crit);
+                let park_ripe = Ripe { started: crate::host::submissions().0, finished: crate::host::submissions().1, ahead: 1 };
+                p.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), park_ripe, || {
+                    if !can_grow {
                         return None;
                     }
-                    PARK_STATS[2].fetch_add(1, Ordering::Relaxed);
-                }
-                heap
-            }) else {
-                // Do NOT fall back to CreateCommittedResource when L0 park is full!
-                return PoolTexture::ParkDeferred;
+                    let desc = D3D12_HEAP_DESC {
+                        SizeInBytes: block_bytes,
+                        Properties: D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_CUSTOM,
+                            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+                            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                            CreationNodeMask: 0,
+                            VisibleNodeMask: 0,
+                        },
+                        Alignment: 0,
+                        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+                    };
+                    let mut heap: Option<ID3D12Heap> = None;
+                    // SAFETY: plain creation of L0 system-RAM GPU-sampleable texture heap.
+                    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                        crate::residency::allocation_error(&e);
+                        tracing::warn!(error = %e, "no L0 parked block of texture memory");
+                    }
+                    if let Some(h) = &heap {
+                        if let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device)) {
+                            tracing::warn!(error = %e, "an L0 parked block of texture memory is not resident");
+                            return None;
+                        }
+                        PARK_STATS[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    heap
+                })
             };
-            is_parked = true;
-            PARK_STATS[0].fetch_add(1, Ordering::Relaxed);
-            PARK_STATS[1].fetch_add(info.SizeInBytes, Ordering::Relaxed);
-            got
+            if let Some(got) = parked_hit {
+                is_parked = true;
+                PARK_STATS[0].fetch_add(1, Ordering::Relaxed);
+                PARK_STATS[1].fetch_add(info.SizeInBytes, Ordering::Relaxed);
+                got
+            } else if over_budget {
+                // Both DXGI VRAM (>= 100%) and L0 park are full: defer cleanly.
+                return PoolTexture::ParkDeferred;
+            } else {
+                // L0 park hit its RAM cap, but DXGI VRAM is still under budget (`used < budget`):
+                // let `TEXTURES` place `reduced` / `small_non2d` road & house textures so they never go black.
+                let Some(got) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+                    let desc = D3D12_HEAP_DESC {
+                        SizeInBytes: block_bytes,
+                        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        Alignment: 0,
+                        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+                    };
+                    let mut heap: Option<ID3D12Heap> = None;
+                    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                        crate::residency::allocation_error(&e);
+                        tracing::warn!(error = %e, "no block of texture memory");
+                    }
+                    if let Some(h) = &heap
+                        && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+                    {
+                        tracing::warn!(error = %e, "a block of texture memory is not resident");
+                        return None;
+                    }
+                    heap
+                }) else {
+                    return PoolTexture::ParkDeferred;
+                };
+                got
+            }
         }
     } else {
         let Some(got) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
