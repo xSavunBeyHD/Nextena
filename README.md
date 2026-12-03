@@ -1,8 +1,11 @@
-# Nextena (v0.6.0)
+# Nextena (v0.6.1)
 
 An AMD Radeon & mid-range PC focused fork of the **VIctory** Xbox Series (Scarlett) D3D12 compatibility layer (built on `eikkapine/victory-amd`), engineered for **8 GB VRAM GPUs**, **16 GB RAM hosts**, and **HDD + NVMe hybrid storage**.
 
-> **Important:** This repository and its releases contain **no game content, assets, or proprietary binaries**. You must supply your own legally obtained Xbox Series files at runtime.
+> **Important (Download & Hardware):**
+> - **Do NOT click `Code -> Download ZIP` to run Nextena** — the source repo does not contain `victory.exe`. Download the pre-built binaries from **[Releases](../../releases)** (extract `core` + both `fidelityfx` zips into the **same** folder), or compile from source with Cargo.
+> - **Requires Hardware Mesh Shaders (AMD RDNA 2 / RX 6000 series or newer).** Older **RDNA 1 (RX 5700 XT / 5600 XT / 5500 XT)**, Vega, and Polaris (RX 580) GPUs lack hardware Mesh Shaders (`DispatchMesh`) and cannot run.
+> - Contains **no game content, assets, or proprietary binaries**. You must supply your own legally obtained Xbox Series files at runtime.
 
 ---
 
@@ -153,6 +156,7 @@ All switches can be set in the environment or in `victory.ini` under `Extra=KEY=
 
 ## Changelog
 
+- **v0.6.1:** Fixed `resource::room_now()` subtracting fragmented `pool::texture_room()` from DXGI `used` (eliminates the `9+ GB` VRAM overflow and `0 given them back` mip-upgrade lockup on 8 GB GPUs); added pre-flight GPU Mesh Shader / missing-DLL checks and early-exit crash log popup in `Nextena_Launcher.ps1`.
 - **v0.6.0:** Added **Async Texture Vault (`texstore` v2)** — background startup thread pre-loads cached `.lv` texture blobs into RAM up to `VICTORY_TEXTURE_STORE_RAM_MB` (newest first, memory-pressure aware) for 0 ms disk/detile hits, plus a bounded FIFO `KeptCache` so newly visited districts stay hot in RAM.
 - **v0.5.6:** Fixed texture-pool fragmentation bypass in `pressure_budget_ok` via `pool::texture_contiguous_room` (prevents silent 16 MiB `CreateHeap` allocations past 100% VRAM budget), added 64 KiB placement alignment + `screen_art` VRAM headroom guard, doubled `let_go_idle` pressured sweep throughput (`32,768` window / `750 ms` cooldown), and tuned 8 GB defaults (`384 MB` margin, `82%` room / `58%` keep) to eliminate WDDM PCIe `copying back` stalls.
 - **v0.5.5:** Guarded pressure uploads with `pressure_budget_ok` to prevent 8.5 GB VRAM overflow on 8 GB GPUs; added `Nextena_Launcher.ps1` & `Nextena_Manager.ps1` with uncapped (`0`) texture mode, fast eviction/pre-upload tuning, and fixed `UpscaleQuality`/`FrameGen`/`RayTracing` forwarding.

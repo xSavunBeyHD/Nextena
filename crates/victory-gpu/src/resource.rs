@@ -2026,26 +2026,27 @@ fn room_now(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            let pool_free = crate::pool::texture_room();
-            let real_used = used.saturating_sub(pool_free);
             let margin = vram_margin_bytes();
-            // If pre-allocated texture pool blocks already hold >= 64 MiB of
-            // reusable free space and live VRAM (excluding those empty pool
-            // holes) is below the safety margin line, allow uploads to fill the
-            // already-allocated pool space at zero extra DXGI VRAM cost.
-            // `pool::budget_tick` (`drain_sparse`) prevents growing new blocks
-            // past the margin line.
-            if pool_free >= (64 << 20) && over_vram_line(budget, real_used, margin) == 0 {
-                return true;
-            }
-            if over_vram_line(budget, real_used, margin) > 0 {
+            let pool_contig = crate::pool::texture_contiguous_room();
+            // Never admit full-res heap-texture growth once DXGI dedicated VRAM
+            // reaches or exceeds `budget` (prevents 9 GB WDDM thrashing on 8 GB cards).
+            if budget > 0 && used >= budget {
                 return false;
+            }
+            if over_vram_line(budget, used, margin) > 0 {
+                // Above the safety margin line (`budget - margin` .. `budget`):
+                // only admit if an existing pool block has a >= 8 MiB contiguous hole
+                // so no new `16 MiB` D3D12 heap is created.
+                return pool_contig >= (8 << 20);
+            }
+            if pool_contig >= (16 << 20) {
+                return true;
             }
             // While the PC's memory is short, windows of title memory come
             // first: textures stop three points earlier, so the card keeps
             // room for them (`crate::shadow::ram_tight`).
             let percent = if crate::shadow::ram_tight() { room_percent().saturating_sub(3) } else { room_percent() };
-            real_used + crate::shadow::card_room_kept() + targets_room_kept()
+            used + crate::shadow::card_room_kept() + targets_room_kept()
                 < budget / 100 * percent
         }
         None => filled < WITHOUT_BUDGET,

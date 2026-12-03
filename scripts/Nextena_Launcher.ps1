@@ -190,7 +190,7 @@ $fontBtnBig = New-Object System.Drawing.Font("Segoe UI", 11.5, [System.Drawing.F
 $fontBtn    = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "Nextena Launcher v0.6.0"
+$form.Text = "Nextena Launcher v0.6.1"
 $form.Size = New-Object System.Drawing.Size(760, 690)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedSingle"
@@ -238,7 +238,7 @@ function New-Button($text, $x, $y, $w, $h, $bg, $fg, $font) {
 
 # Header
 $form.Controls.Add((New-Label "NEXTENA LAUNCHER" 20 14 260 30 $fontTitle $cAccent))
-$form.Controls.Add((New-Label "v0.6.0  |  DirectStorage Coalescing  |  Zero-Black  |  Async TexVault" 280 23 450 20 $fontSub $cMuted))
+$form.Controls.Add((New-Label "v0.6.1  |  DirectStorage Coalescing  |  Zero-Black  |  Async TexVault" 280 23 450 20 $fontSub $cMuted))
 $hwText = "$($hw.CpuName) ($($hw.Threads)T)  •  $($hw.RamGB) GB RAM  •  $($hw.GpuName) (~$($hw.VramGB) GB)  •  $($hw.Drive) ($($hw.Media))"
 $form.Controls.Add((New-Label $hwText 22 48 700 20 $fontSub $cMuted))
 
@@ -403,13 +403,27 @@ $SaveAll = {
 }
 
 # Bottom Action Buttons
-$btnPlay = New-Button "OYUNU BASLAT  (NEXTENA v0.6.0)" 20 584 295 46 $cAccent $cBg $fontBtnBig
+$btnPlay = New-Button "OYUNU BASLAT  (NEXTENA v0.6.1)" 20 584 295 46 $cAccent $cBg $fontBtnBig
 $btnPlay.Add_Click({
     & $SaveAll
     $rt = Build-RuntimeEnv $ini $extra $hw
     $gameBin = Join-Path $rt.GameDir $GameExe
     if (-not (Test-Path -LiteralPath $ExePath)) {
-        [System.Windows.Forms.MessageBox]::Show("victory.exe bulunamadi: $ExePath", "Nextena", "OK", "Error") | Out-Null; return
+        [System.Windows.Forms.MessageBox]::Show("victory.exe bulunamadi: $ExePath`n`nGitHub'da 'Code -> Download ZIP' yerine Releases sekmesindeki Nextena release paketini indirin.", "Nextena", "OK", "Error") | Out-Null; return
+    }
+    $d3d12Core = Join-Path $AppDir "D3D12\D3D12Core.dll"
+    if (-not (Test-Path -LiteralPath $d3d12Core)) {
+        [System.Windows.Forms.MessageBox]::Show("D3D12\D3D12Core.dll eksik!`nRelease zip icindeki D3D12 klasorunu victory.exe yanina cikarin.", "Nextena", "OK", "Error") | Out-Null; return
+    }
+    if ($rt.Env["VICTORY_FSR_PC"] -eq "1") {
+        $ffxDll = Join-Path $AppDir "fidelityfx\amd_fidelityfx_upscaler_dx12.dll"
+        if (-not (Test-Path -LiteralPath $ffxDll)) {
+            [System.Windows.Forms.MessageBox]::Show("fidelityfx\amd_fidelityfx_upscaler_dx12.dll eksik!`nReleases sayfasindaki FidelityFX zip dosyalarini da ayni klasore cikarin (veya Upscaler = Off secin).", "Nextena", "OK", "Error") | Out-Null; return
+        }
+    }
+    if ($hw.GpuName -match 'RX\s*5\d{3}|RX\s*[45]\d{2}|Vega|R9|R7|GTX\s*10|GTX\s*9') {
+        $gpuAns = [System.Windows.Forms.MessageBox]::Show("Tespit edilen GPU ($($hw.GpuName)) donanimsal Mesh Shader desteklemiyor olabilir (minimum AMD RX 6000 / RDNA 2 gerekir).`n`nYine de baslatmayi denemek istiyor musunuz?", "Nextena - GPU Uyarisi", "YesNo", "Warning")
+        if ($gpuAns -ne "Yes") { return }
     }
     if (-not (Test-Path -LiteralPath $gameBin)) {
         [System.Windows.Forms.MessageBox]::Show("$GameExe bulunamadi: $gameBin", "Nextena", "OK", "Warning") | Out-Null; return
@@ -425,10 +439,31 @@ $btnPlay.Add_Click({
     foreach ($k in $rt.Env.Keys) { Set-Item "env:$k" ([string]$rt.Env[$k]) }
     New-Item -ItemType Directory -Force $LogsDir | Out-Null
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $env:VICTORY_LOG_FILE         = Join-Path $LogsDir "run-$stamp.log"
+    $logFile = Join-Path $LogsDir "run-$stamp.log"
+    $env:VICTORY_LOG_FILE         = $logFile
     $env:VICTORY_FRAME_TIMES_FILE = Join-Path $LogsDir "frames-$stamp.csv"
     $rt.Env.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" } | Set-Content (Join-Path $LogsDir "settings-$stamp.txt")
-    Start-Process -FilePath $ExePath -WorkingDirectory $AppDir -ArgumentList @('run', '--console', $rt.Console, "`"$gameBin`"", '--execute')
+    $proc = Start-Process -FilePath $ExePath -WorkingDirectory $AppDir -ArgumentList @('run', '--console', $rt.Console, "`"$gameBin`"", '--execute') -PassThru
+    $btnPlay.Enabled = $false
+    $btnPlay.Text = "Baslatiliyor..."
+    [System.Windows.Forms.Application]::DoEvents()
+    $exitedEarly = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Milliseconds 100
+        [System.Windows.Forms.Application]::DoEvents()
+        if ($proc.HasExited) { $exitedEarly = $true; break }
+    }
+    if ($exitedEarly) {
+        $btnPlay.Enabled = $true
+        $btnPlay.Text = "OYUNU BASLAT  (NEXTENA v0.6.1)"
+        $errTail = if (Test-Path $logFile) {
+            (Get-Content $logFile -Tail 15 | Out-String).Trim()
+        } else {
+            "Log olusturulamadi (ExitCode: $($proc.ExitCode)). Visual C++ 2015-2022 x64 Runtime ve guncel AMD surucusu kurulu oldugundan emin olun."
+        }
+        [System.Windows.Forms.MessageBox]::Show("Oyun acilista kapandi (ExitCode: $($proc.ExitCode)).`n`nSon log satirlari:`n$errTail", "Nextena - Baslatma Hatasi", "OK", "Error") | Out-Null
+        return
+    }
     $form.Close()
 })
 $form.Controls.Add($btnPlay)
