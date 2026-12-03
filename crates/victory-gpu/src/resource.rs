@@ -2988,19 +2988,27 @@ fn host_texture_as(
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+    {
         // SAFETY: the description has the host layout, as below.
-        && let Some(t) = unsafe {
-            crate::pool::texture(
+        match unsafe {
+            crate::pool::texture_or_defer(
                 &host.device,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
             )
+        } {
+            crate::pool::PoolTexture::Placed(t) => {
+                crate::host::name(&t, || {
+                    format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
+                });
+                return Some(t);
+            }
+            crate::pool::PoolTexture::ParkDeferred => {
+                // L0 park ceiling reached: defer cleanly instead of storming CreateCommittedResource.
+                return None;
+            }
+            crate::pool::PoolTexture::NotPooled => {}
         }
-    {
-        crate::host::name(&t, || {
-            format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
-        });
-        return Some(t);
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {

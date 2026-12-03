@@ -676,7 +676,7 @@ pub(crate) fn park_can_grow_for(
     if let Some([_, _, shared_budget, shared_used]) = memory
         && shared_budget > 0
     {
-        let keep_free = (shared_budget / 4).clamp(1536 << 20, 3072 << 20).min(shared_budget / 2);
+        let keep_free = (shared_budget / 6).clamp(1024 << 20, 2048 << 20).min(shared_budget / 2);
         let cap = shared_budget.saturating_sub(keep_free);
         if shared_used.saturating_add(block_bytes) > cap {
             return false;
@@ -1077,6 +1077,16 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece, parked: bool) {
     }
 }
 
+/// Result of [`texture_or_defer`]: placed in a pool block, not eligible for
+/// pooling (caller may use `CreateCommittedResource`), or deferred because
+/// `VICTORY_TEX_PARK=1` is at its L0 shared-RAM ceiling (caller must NOT fall
+/// back to `CreateCommittedResource`, preventing VRAM/prelude crash storms).
+pub(crate) enum PoolTexture {
+    Placed(ID3D12Resource),
+    NotPooled,
+    ParkDeferred,
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
@@ -1087,8 +1097,23 @@ pub(crate) unsafe fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    match unsafe { texture_or_defer(device, desc, state) } {
+        PoolTexture::Placed(t) => Some(t),
+        _ => None,
+    }
+}
+
+/// Like [`texture`], distinguishing `ParkDeferred` from `NotPooled`.
+///
+/// # Safety
+/// `desc` is a valid description.
+pub(crate) unsafe fn texture_or_defer(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> PoolTexture {
     if !on() {
-        return None;
+        return PoolTexture::NotPooled;
     }
     // Small textures lie at multiples of 4 KiB where the host allows it
     // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
@@ -1103,7 +1128,7 @@ pub(crate) unsafe fn texture(
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
     if info.SizeInBytes == u64::MAX {
-        return None;
+        return PoolTexture::NotPooled;
     }
     let block_bytes = texture_block_bytes();
     let park_active = park_on();
@@ -1126,7 +1151,7 @@ pub(crate) unsafe fn texture(
             let parked_bytes = p.blocks() as u64 * block_bytes;
             let can_grow = park_can_grow_for(memory, parked_bytes, block_bytes, max_park, host_pressure, crit);
             let park_ripe = Ripe { started: crate::host::submissions().0, finished: crate::host::submissions().1, ahead: 1 };
-            let got = p.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), park_ripe, || {
+            let Some(got) = p.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), park_ripe, || {
                 if !can_grow {
                     return None;
                 }
@@ -1156,14 +1181,17 @@ pub(crate) unsafe fn texture(
                     PARK_STATS[2].fetch_add(1, Ordering::Relaxed);
                 }
                 heap
-            })?;
+            }) else {
+                // Do NOT fall back to CreateCommittedResource when L0 park is full!
+                return PoolTexture::ParkDeferred;
+            };
             is_parked = true;
             PARK_STATS[0].fetch_add(1, Ordering::Relaxed);
             PARK_STATS[1].fetch_add(info.SizeInBytes, Ordering::Relaxed);
             got
         }
     } else {
-        lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+        let Some(got) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: block_bytes,
                 Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1183,7 +1211,10 @@ pub(crate) unsafe fn texture(
                 return None;
             }
             heap
-        })?
+        }) else {
+            return PoolTexture::NotPooled;
+        };
+        got
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
@@ -1212,11 +1243,11 @@ pub(crate) unsafe fn texture(
                     )
                 });
             }
-            Some(made)
+            PoolTexture::Placed(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
-            None
+            lock(if is_parked { &PARKED } else { &TEXTURES }).give(piece, now());
+            PoolTexture::NotPooled
         }
     }
 }
@@ -1607,9 +1638,9 @@ mod tests {
         assert_eq!(park_max_bytes_for(None, Some(16 * GIB)), 2560 * MIB);
         assert_eq!(park_max_bytes_for(None, Some(32 * GIB)), 4096 * MIB);
         assert_eq!(park_max_bytes_for(Some(3072), Some(16 * GIB)), 3072 * MIB);
-        // Shared budget 7400 MiB -> keep_free = 1850 MiB -> cap = 5550 MiB.
-        let ok_mem = Some([7000 * MIB, 6900 * MIB, 7400 * MIB, 4000 * MIB]);
-        let full_shared = Some([7000 * MIB, 6900 * MIB, 7400 * MIB, 5600 * MIB]);
+        // Shared budget 7400 MiB -> keep_free = 1233 MiB -> cap = 6167 MiB.
+        let ok_mem = Some([7000 * MIB, 6900 * MIB, 7400 * MIB, 5000 * MIB]);
+        let full_shared = Some([7000 * MIB, 6900 * MIB, 7400 * MIB, 6200 * MIB]);
         assert!(park_can_grow_for(ok_mem, 1024 * MIB, 16 * MIB, 2560 * MIB, false, false));
         assert!(!park_can_grow_for(ok_mem, 2560 * MIB, 16 * MIB, 2560 * MIB, false, false));
         assert!(!park_can_grow_for(full_shared, 1024 * MIB, 16 * MIB, 2560 * MIB, false, false));
