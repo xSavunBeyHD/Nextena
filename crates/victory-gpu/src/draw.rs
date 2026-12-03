@@ -3487,7 +3487,18 @@ impl State {
                 // under the DXGI budget and never overflows 8 GB VRAM.
                 let reduced = !has_its_texture && !already_resident && !swaps && !parked && {
                     const TEXTURE_2D_VIEW: u32 = 4;
-                    let levels = crate::resource::pressure_levels();
+                    let base_levels = crate::resource::pressure_levels();
+                    // Adaptive low-mip: when VRAM reaches >=85% of budget, drop at least 3
+                    // mip levels (1/64th size) so new world/character textures always fit as
+                    // blurry placeholders in Tier-2 headroom instead of turning pitch black.
+                    let levels = if base_levels > 0
+                        && memory.is_some_and(|[budget, used, ..]| {
+                            budget > 0 && used.saturating_mul(100) >= budget.saturating_mul(85)
+                        }) {
+                        base_levels.max(3).min(4)
+                    } else {
+                        base_levels
+                    };
                     match heap.handle(index).and_then(crate::descriptor::view) {
                         Some(View::Placed(false, resource, desc))
                             if levels > 0 && resource[0] != 1 && desc[1] == TEXTURE_2D_VIEW && crate::resource::held_only() =>
@@ -3522,9 +3533,9 @@ impl State {
                 // asphalt roads & vehicle decals load without overflowing VRAM.
                 let small_non2d = !has_its_texture && !already_resident && !swaps && !parked && !reduced && {
                     const SMALL_MAX: u64 = 512 << 10;
-                    const ARRAY_MAX: u64 = 4 << 20;
+                    const ARRAY_MAX: u64 = 8 << 20;
                     const TEXTURE_2D_ARRAY_VIEW: u32 = 5;
-                    const SMALL_BUDGET: u64 = 8 << 20;
+                    const SMALL_BUDGET: u64 = 16 << 20;
                     let levels = crate::resource::pressure_levels();
                     match heap.handle(index).and_then(crate::descriptor::view) {
                         Some(View::Placed(false, resource, desc))

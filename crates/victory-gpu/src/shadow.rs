@@ -3689,13 +3689,18 @@ pub(crate) fn let_go_idle() {
                 continue;
             }
             // Never evict a window holding GPU-only shader writes
-            // (`VICTORY_WC_NO_BACK` / `keep_stores`): its newest bytes live only
-            // on the card, so evicting it during a death/pause blackout destroys them.
-            if s.stores_kept() || s.has_card_owned.load(Ordering::Acquire) {
-                continue;
-            }
+            // (`VICTORY_WC_NO_BACK` / `has_card_owned`): its newest bytes live only
+            // on the card. For shared-RAM windows with `stores_kept` (without
+            // `has_card_owned`), allow eviction once idle for 15s under RAM pressure
+            // so `LOOSE` does not grow unboundedly to multi-GB.
             let used = s.used.load(Ordering::Relaxed);
             let vram_only = s.card_direct() || s.mapped;
+            if s.has_card_owned.load(Ordering::Acquire) {
+                continue;
+            }
+            if s.stores_kept() && (vram_only || !tight || !crate::host::long_ago(used, 15_000, IDLE_FRAMES)) {
+                continue;
+            }
             if vram_only {
                 if !keep_card_windows && crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES) {
                     eligible_vram.push((used, key));

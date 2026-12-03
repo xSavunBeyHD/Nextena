@@ -1402,10 +1402,21 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
     if set == Some(0) {
         return 0;
     }
-    let max = set.unwrap_or_else(|| match video_memory_percent() {
-        0..95 => 1024,
-        95..98 => 512,
-        _ => 256,
+    let max = set.unwrap_or_else(|| {
+        let pct = video_memory_percent();
+        if crate::residency::vram_policy().tier == crate::residency::VramTier::Gb8 {
+            match pct {
+                0..75 => 1024,
+                75..90 => 512,
+                _ => 256,
+            }
+        } else {
+            match pct {
+                0..95 => 1024,
+                95..98 => 512,
+                _ => 256,
+            }
+        }
     });
     let mut skip = 0u32;
     while (desc.width >> skip) > max || (u64::from(desc.height) >> skip) > max {
@@ -1990,13 +2001,27 @@ pub(crate) fn reduce_levels(address: u64, desc: &[u32; 14], levels: u32) {
 ///   grow brand-new 16 MiB D3D12 heaps once the card is already at/over 100%
 ///   budget, which otherwise pushes 8 GB cards to 8.5+ GB and triples GPU time
 ///   via PCIe paging).
+#[cfg(windows)]
+fn pool_tex_cap_mb(budget: u64) -> Option<u64> {
+    (crate::residency::vram_policy().tier == crate::residency::VramTier::Gb8 && budget > 0)
+        .then(|| ((budget >> 20) * 35 / 100).clamp(2240, 2368))
+}
+
 #[cfg(any(windows, test))]
 pub(crate) fn pressure_budget_ok(memory: Option<[u64; 4]>, pool_free: u64, bytes: u64) -> bool {
     if pool_free >= bytes {
         return true;
     }
     match memory {
-        Some([budget, used, ..]) if budget > 0 => used.saturating_add(bytes) < budget,
+        Some([budget, used, ..]) if budget > 0 => {
+            #[cfg(all(windows, not(test)))]
+            if let Some(cap_mb) = pool_tex_cap_mb(budget)
+                && crate::pool::memory()[0] >= cap_mb
+            {
+                return false;
+            }
+            used.saturating_add(bytes) < budget
+        }
         _ => true,
     }
 }
@@ -2015,6 +2040,15 @@ fn room_now(memory: Option<[u64; 4]>) -> bool {
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
     if let Some(limit) = limit {
         return filled < limit;
+    }
+    // On 8 GB cards, enforce the Tier-1 full-res `pool_tex` ceiling BEFORE
+    // `filled < floor` so alignment/fragmentation cannot bloat `pool_tex` to
+    // 3.2+ GB during loading and starve Tier-2 blurry/road/character headroom.
+    if let Some([budget, ..]) = memory
+        && let Some(cap_mb) = pool_tex_cap_mb(budget)
+        && crate::pool::memory()[0] >= cap_mb
+    {
+        return crate::pool::texture_contiguous_room() >= (8 << 20);
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
@@ -2441,7 +2475,7 @@ pub(crate) fn let_go_idle() {
     // full-table eviction spikes over 100k+ resident bound-slot textures.
     const EMPTY_PRESSURE_SWEEP_COOLDOWN_MS: u64 = 750;
     const PRESSURE_SWEEP_WINDOW: usize = 32_768;
-    const PRESSURE_MAX_LOCK_CHECKS: usize = 4_096;
+    const PRESSURE_MAX_LOCK_CHECKS: usize = 8_192;
     const MIN_PRESSURE_SWEEP_PROGRESS_BYTES: u64 = 4 << 20;
     static PRESSURE_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static PRESSURE_STREAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2476,6 +2510,7 @@ pub(crate) fn let_go_idle() {
     });
     let all = textures();
     let began = std::time::Instant::now();
+    let prescan_budget_ms = if sweep_budget_ms > 0 { (sweep_budget_ms / 2).max(2) } else { 0 };
     let full_len = all.len();
     // With a limit, scan a bounded rolling window (`PRESSURE_SWEEP_WINDOW`),
     // collecting idle candidates and sorting longest-idle first.
@@ -2484,11 +2519,13 @@ pub(crate) fn let_go_idle() {
     if most != u64::MAX {
         let pfrom = PRESSURE_FROM.load(Relaxed);
         let mut last_at = 0usize;
+        let mut timed_out = false;
         for &at in all.range(pfrom..).take(PRESSURE_SWEEP_WINDOW) {
-            if sweep_budget_ms > 0
+            if prescan_budget_ms > 0
                 && (pressure_scanned & 255) == 255
-                && began.elapsed().as_millis() as u64 >= sweep_budget_ms
+                && began.elapsed().as_millis() as u64 >= prescan_budget_ms
             {
+                timed_out = true;
                 break;
             }
             pressure_scanned += 1;
@@ -2500,7 +2537,12 @@ pub(crate) fn let_go_idle() {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
-        PRESSURE_FROM.store(if pressure_scanned == PRESSURE_SWEEP_WINDOW { last_at + 1 } else { 0 }, Relaxed);
+        let next_pfrom = if timed_out || pressure_scanned == PRESSURE_SWEEP_WINDOW {
+            last_at.saturating_add(1)
+        } else {
+            0
+        };
+        PRESSURE_FROM.store(next_pfrom, Relaxed);
         by_age.sort_unstable();
     }
     // Without one, while textures are kept for minutes, a part of them at
@@ -2522,13 +2564,21 @@ pub(crate) fn let_go_idle() {
     let mut lock_checks = 0usize;
     let mut stale_checks = 0usize;
     let mut to_retire: Vec<std::sync::Arc<HostTexture>> = Vec::new();
+    let retire_began = std::time::Instant::now();
+    let retire_budget_ms = if sweep_budget_ms > 0 {
+        if most != u64::MAX { sweep_budget_ms.max(10) } else { (sweep_budget_ms / 2).max(4) }
+    } else {
+        0
+    };
+    let mut skip_arc = 0u64;
+    let mut skip_com = 0u64;
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most || (most != u64::MAX && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
             break;
         }
-        if sweep_budget_ms > 0
+        if retire_budget_ms > 0
             && (looked & 31) == 31
-            && began.elapsed().as_millis() as u64 >= sweep_budget_ms
+            && retire_began.elapsed().as_millis() as u64 >= retire_budget_ms
         {
             break;
         }
@@ -2570,9 +2620,18 @@ pub(crate) fn let_go_idle() {
                 None
             } else {
                 let idle = made.as_ref().is_some_and(|(host, _)| {
-                    crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES)
-                        && std::sync::Arc::strong_count(host) == 1
-                        && crate::host::references(&host.texture) == 1
+                    if !crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES) {
+                        return false;
+                    }
+                    if std::sync::Arc::strong_count(host) != 1 {
+                        skip_arc += 1;
+                        return false;
+                    }
+                    if crate::host::references(&host.texture) != 1 {
+                        skip_com += 1;
+                        return false;
+                    }
+                    true
                 });
                 if idle {
                     // Under the lock: the next use must not find the staging
@@ -2625,6 +2684,25 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    if most != u64::MAX {
+        static LAST_SWEEP_LOG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let last = LAST_SWEEP_LOG_MS.load(Relaxed);
+        if now_sweep.saturating_sub(last) >= 15_000 {
+            LAST_SWEEP_LOG_MS.store(now_sweep, Relaxed);
+            tracing::info!(
+                went,
+                freed_mb = bytes >> 20,
+                most_mb = most >> 20,
+                idle_ms,
+                scanned = pressure_scanned,
+                candidates = by_age.len(),
+                lock_checks,
+                skip_arc,
+                skip_com,
+                "pressure sweep"
+            );
+        }
+    }
     if went > 0 {
         crate::host::trail(|| {
             format!(

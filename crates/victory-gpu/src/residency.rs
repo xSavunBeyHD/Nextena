@@ -584,8 +584,12 @@ pub(crate) fn vram_keep_for(budget: u64, used: u64, base_keep_pct: u64, avail_co
         (KEPT_MS, u64::MAX)
     } else if used < share((k + 5).min(97)) {
         (IDLE_MS, used - share(k.saturating_sub(4)))
-    } else {
+    } else if used < share(94) {
         (SHORT_MS, used - share(k.saturating_sub(7)))
+    } else {
+        // Never drop idle time below SHORT_MS (3 s): shorter windows evict
+        // textures right behind the camera or on the player character.
+        (SHORT_MS, used - share(k.saturating_sub(14).max(32)))
     }
 }
 
@@ -714,6 +718,10 @@ mod tests {
         assert_eq!(vram_keep_for(budget, 12_000 * MIB, 83, Some(2 * GIB)).0, 5_000);
         // Critical commit (<1.5 GiB) steps watermark down to 63% (~9.7 GB)
         assert_eq!(vram_keep_for(budget, 12_000 * MIB, 83, Some(GIB)).0, 3_000);
+        // Over 94% / over DXGI budget deepens eviction target while keeping 3 s grace window
+        let (critical_ms, critical_evict) = vram_keep_for(6_586 * MIB, 7_470 * MIB, 50, Some(6 * GIB));
+        assert_eq!(critical_ms, 3_000);
+        assert!(critical_evict > 5_000 * MIB);
         // 16 GB RAM hosts do not false-latch pool wipes on Windows standby dips when commit >= 3.5 GiB
         assert!(!next_pressure_for_host(false, 768 * MIB, 6 * GIB, 16 * GIB));
         assert!(!next_pressure_for_host(false, 362 * MIB, 5594 * MIB, 16 * GIB));
