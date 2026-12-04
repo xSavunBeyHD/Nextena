@@ -474,6 +474,9 @@ pub(crate) struct State {
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
+    /// `(list.epoch(), effective_depth_state)` when bound RTVs and DSV were
+    /// last transitioned (`ReVIctory ad297b1`).
+    targets_ready: std::cell::Cell<Option<(u64, u32)>>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
@@ -1838,6 +1841,7 @@ impl State {
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
+        self.targets_ready.set(None);
         self.targets.clear();
         let mut views: Few<(Option<&ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>), 8> =
             Few::default();
@@ -2010,6 +2014,7 @@ impl State {
             self.set_topology(list, self.topology);
         }
         self.host_targets = None;
+        self.targets_ready.set(None);
         if self.targets_set {
             let handles = std::mem::take(&mut self.target_handles);
             self.set_targets(list, &handles, self.depth_handle);
@@ -2045,6 +2050,7 @@ impl State {
             self.set_topology(list, self.topology);
         }
         self.host_targets = None;
+        self.targets_ready.set(None);
         if self.targets_set {
             let handles = std::mem::take(&mut self.target_handles);
             self.set_targets(list, &handles, self.depth_handle);
@@ -2301,18 +2307,8 @@ impl State {
             }
         }
         const RENDER_TARGET: u32 = 0x4;
-        for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
-        }
-        if self.depth != 0 {
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
-            // A view that writes neither plane keeps the texture readable:
-            // the depth read state, together with the shader read states
-            // if this draw's shaders read the same texture (the write state
-            // put it out of the state those views need, and a move to it
-            // and back for every such draw).
-            let state = if self.depth_state == DEPTH_READ {
+        let depth_state = if self.depth != 0 {
+            if self.depth_state == DEPTH_READ {
                 let (tested, read) = TESTED_DEPTH.get();
                 if read && tested == self.depth {
                     DEPTH_READ | SHADER_RESOURCE
@@ -2321,8 +2317,20 @@ impl State {
                 }
             } else {
                 DEPTH_WRITE
-            };
-            crate::list::ensure_state(list, self.depth as This, state);
+            }
+        } else {
+            0
+        };
+        if self.targets_ready.get() != Some((list.epoch(), depth_state)) {
+            for &t in &self.targets {
+                crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            }
+            if self.depth != 0 {
+                // A depth texture shaders also write: what they wrote, first.
+                list.twin_use(self.depth as This, false, true);
+                crate::list::ensure_state(list, self.depth as This, depth_state);
+            }
+            self.targets_ready.set(Some((list.epoch(), depth_state)));
         }
         Some(p)
     }

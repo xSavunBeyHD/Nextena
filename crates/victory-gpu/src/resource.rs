@@ -2003,8 +2003,17 @@ pub(crate) fn reduce_levels(address: u64, desc: &[u32; 14], levels: u32) {
 ///   via PCIe paging).
 #[cfg(windows)]
 fn pool_tex_cap_mb(budget: u64) -> Option<u64> {
-    (crate::residency::vram_policy().tier == crate::residency::VramTier::Gb8 && budget > 0)
-        .then(|| ((budget >> 20) * 35 / 100).clamp(2240, 2368))
+    if crate::residency::vram_policy().tier != crate::residency::VramTier::Gb8 || budget == 0 {
+        return None;
+    }
+    // Only enforce the pre-load pool ceiling while render targets or card buffers
+    // are still waiting to be allocated (`victory-rx580 v0.2.9`). Once the world
+    // has allocated them, `used` reflects the real adapter footprint so textures
+    // are not locked out while the card still has room.
+    if crate::shadow::card_room_kept() == 0 && targets_room_kept() == 0 {
+        return None;
+    }
+    Some(((budget >> 20) * 35 / 100).clamp(2240, 2368))
 }
 
 #[cfg(any(windows, test))]
