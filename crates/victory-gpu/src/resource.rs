@@ -3675,6 +3675,75 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
     *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// For the frame line: how many host copies on the card hold what another
+/// one holds already (the same description, first level and hash of the
+/// bytes read), and the bytes beyond one of each group: what letting them
+/// share one copy would give back, without losing a pixel. Nothing is
+/// shared yet (`VICTORY_TEXTURE_SHARE` experiment): this only says whether
+/// it is worth doing.
+///
+/// Off unless `VICTORY_TEXTURE_SHARE_CENSUS=1`: it walks every host copy
+/// under the table's lock, and on a busy session that is long enough to
+/// stall the streaming thread (run 20261204: frames of 0.4 to 1.6 s at the
+/// line, and textures let go while their memory was on its way back).
+#[cfg(windows)]
+pub(crate) fn sharing_census_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("VICTORY_TEXTURE_SHARE_CENSUS").as_deref(), Ok("1")))
+}
+
+#[cfg(windows)]
+pub(crate) fn sharing_census() {
+    use std::collections::HashMap;
+    let mut groups: HashMap<(u128, u64, u32, u32), (u64, u64)> = HashMap::new();
+    let (mut copies, mut bytes) = (0u64, 0u64);
+    let seen: Vec<(u128, u64, u32, u32, u64)> = {
+        let all = textures();
+        let mut seen = Vec::new();
+        for &at in all.iter() {
+            // SAFETY: as in `let_go_idle`: under the table's lock.
+            let r = unsafe { &*(at as *const Resource) };
+            if !fills(&r.desc) {
+                continue;
+            }
+            let Some(host) = made_copy(at as This) else { continue };
+            if host.bytes == 0 || host.tiled.is_some() {
+                continue;
+            }
+            let held = *host.holds.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((first, digest)) = held {
+                seen.push((digest.0, host.bytes, first, host.flags, host.bytes));
+            }
+        }
+        seen
+    };
+    for (digest, bytes_each, first, flags, _) in seen {
+        copies += 1;
+        bytes += bytes_each;
+        let group = groups.entry((digest, bytes_each, first, flags)).or_insert((0, 0));
+        group.0 += 1;
+        group.1 += bytes_each;
+    }
+    let mut spare = 0u64;
+    let mut spare_bytes = 0u64;
+    for (count, group_bytes) in groups.values() {
+        if *count > 1 {
+            let each = group_bytes / count;
+            spare += count - 1;
+            spare_bytes += group_bytes - each;
+        }
+    }
+    tracing::info!(
+        "host copies of the same content on the card: {} of {} ({} MB) share what {} others hold already, \
+         {} MB beyond one of each group (VICTORY_TEXTURE_SHARE: not on)",
+        spare,
+        copies,
+        bytes >> 20,
+        groups.values().filter(|(count, _)| *count > 1).count(),
+        spare_bytes >> 20
+    );
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]

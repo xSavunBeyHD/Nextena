@@ -1170,6 +1170,43 @@ pub(crate) struct TextureRecheck {
     pub(crate) changed_in_place: bool,
 }
 
+/// Texture slots let go by [`TextureQueue::trim`] since the start.
+pub(crate) static TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Frames a slot that was looked at and still has no memory may stay in the
+/// queue (`VICTORY_TEXTURE_QUEUE_AGE`, unset: 1800 frames; `0`: never let
+/// go).
+pub(crate) fn queue_age() -> u64 {
+    static AGE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *AGE.get_or_init(|| {
+        let age = match std::env::var("VICTORY_TEXTURE_QUEUE_AGE") {
+            Ok(v) => v.trim().parse::<u64>().unwrap_or(1800),
+            Err(_) => 1800,
+        };
+        tracing::info!(
+            age,
+            "texture slots still without their memory after this many frames are let go \
+             (VICTORY_TEXTURE_QUEUE_AGE, 0: never)"
+        );
+        age
+    })
+}
+
+/// How long a texture whose memory is unmapped may keep what it showed while
+/// the card is under pressure (`VICTORY_TEXTURE_AWAY_PRESSURE_MS`, unset:
+/// 500 ms, as before; 0: at once). Longer keeps a car or a boat from going
+/// black while its textures stream in and out, but holds their views and
+/// memory for that long: on a full 8 GB card 2000 ms cut the null slots
+/// fourfold and tripled stale ones (run 20261204: p50 55 -> 81 ms/frame).
+fn away_pressure_ms() -> u64 {
+    const WAS: u64 = 500;
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| match std::env::var("VICTORY_TEXTURE_AWAY_PRESSURE_MS") {
+        Ok(v) => v.trim().parse::<u64>().unwrap_or(WAS),
+        Err(_) => WAS,
+    })
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -1437,6 +1474,39 @@ impl TextureQueue {
     /// (0: not uploaded, or all of it was).
     fn mapped(&self, index: u32) -> u64 {
         self.slots.get(&index).map_or(0, |w| w.mapped)
+    }
+
+    /// Slots that were looked at and still have no memory `after` frames
+    /// after they were written are let go: the memory they wanted went and
+    /// nothing mapped it again, and left in the queue they were looked at
+    /// for ever while fresh writes waited behind them (run 20261204: 36,000
+    /// slots, the oldest written 6,500 frames before, 26,000 of them still
+    /// waiting for memory). They come back as the title writes them again.
+    /// `after` 0: never let go (`VICTORY_TEXTURE_QUEUE_AGE=0`). Returns how
+    /// many were let go.
+    fn trim(&mut self, frame: u64, after: u64) -> usize {
+        if after == 0 {
+            return 0;
+        }
+        let queued = std::sync::Arc::clone(&self.queued);
+        let before = self.slots.len();
+        self.slots.retain(|&index, w| {
+            let stale = w.due <= frame
+                && w.mapped == 0
+                && w.looks > 0
+                && frame.saturating_sub(w.written) > after;
+            if stale {
+                queued.set(index, false);
+            }
+            !stale
+        });
+        let gone = before - self.slots.len();
+        if gone > 0 {
+            let slots = &self.slots;
+            self.held.retain(|index, _| slots.contains_key(index));
+            TRIMMED.fetch_add(gone as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        gone
     }
 
     /// For the frame line: slots in the queue; of them due at `frame`;
@@ -2182,7 +2252,10 @@ impl HostHeap {
     /// ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let (due, census) = {
-            let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            // Slots whose memory never arrived would otherwise be looked at
+            // for ever and push fresh writes behind them.
+            let _ = textures.trim(frame, queue_age());
             (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
         };
         (TextureQueue::in_order(due, max), census)
@@ -2579,9 +2652,13 @@ impl HostHeap {
         let wait = *WAIT.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AWAY_MS)
         });
-        // Under VRAM pressure (`!room_lately`), release already-unmapped textures
-        // promptly (500 ms) so dead streamed-out slots do not starve live cutscene textures.
-        let wait = if crate::resource::room_lately() { wait } else { wait.min(500) };
+        // Under VRAM pressure (`!room_lately`), release already-unmapped
+        // textures promptly so dead streamed-out slots do not starve live
+        // cutscene textures. Not at 500 ms as before: a car or a boat whose
+        // textures stream in and out as it moves was unmapped for a moment
+        // and went black between the two (`VICTORY_TEXTURE_AWAY_PRESSURE_MS`,
+        // unset: 2000 ms; 0: at once, as before).
+        let wait = if crate::resource::room_lately() { wait } else { wait.min(away_pressure_ms()) };
         let _made = self.made.lock(index);
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return false;
