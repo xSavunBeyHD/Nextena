@@ -11493,6 +11493,11 @@ impl Meter {
                     );
                 }
                 tracing::info!(
+                    "texture slots let go after waiting this long for their memory (VICTORY_TEXTURE_QUEUE_AGE={} frames), since the start: {}",
+                    crate::descriptor::host::queue_age(),
+                    crate::descriptor::host::TRIMMED.load(Ordering::Relaxed)
+                );
+                tracing::info!(
                     "slots of textures made while lists sent before them ran, shown once those had run (VICTORY_SHOW_NEW_LATER={}), since the start: {}",
                     u8::from(crate::descriptor::host::show_new_later()),
                     crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)
@@ -11523,6 +11528,16 @@ impl Meter {
                     crate::resource::REDUCED_COUNTS[1].load(Ordering::Relaxed),
                     crate::resource::REDUCED_COUNTS[2].load(Ordering::Relaxed)
                 );
+                if crate::resource::sharing_census_enabled() {
+                    // Walking every texture's host copy takes about as long as
+                    // the card accounting line: once a minute is enough. Off
+                    // by default: the walk holds the table's lock and can
+                    // stall the streaming thread on a busy session.
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) % 12 == 0 {
+                        crate::resource::sharing_census();
+                    }
+                }
                 tracing::info!("textures shown, since the start (crate::texlate): {}", crate::texlate::line());
                 if let Some(line) = crate::texstore::line() {
                     tracing::info!("{line}");
