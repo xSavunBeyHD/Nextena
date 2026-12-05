@@ -278,11 +278,27 @@ const FUTILE_RECLAIM_BYTES: u64 = 128 << 20;
 /// on one thread: minutes at 8 fps instead of 30.
 const FUTILE_BACKOFF_MS: u64 = 10_000;
 static FUTILE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// The same backoff for a reclaim that was made because shared GPU memory was
+/// over its line and that gave back no shared memory either. On an 8 GB card
+/// the title plus our windows settle near 88-92 % of the shared budget and
+/// stay there: every `make_prelude`/`close` (cooldown 250 ms) trimmed every
+/// pool and released idle windows, freed almost nothing, and the sweeps cost
+/// 100-150 MB of work each (run 14:47: 356 reclaims, shared 87-96 %, commit
+/// 3.6 GB free the whole time). Shared-driven emergency is now softened for
+/// `FUTILE_BACKOFF_MS` after one that gave nothing back, but never above the
+/// hard shared line below, and the 1 s sweep still trims gently throughout.
+const FUTILE_SHARED_HARD_PCT: u32 = 95;
+static FUTILE_SHARED_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 static IN_EMERGENCY: AtomicBool = AtomicBool::new(false);
 static CACHED_COMMIT_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
 static CACHED_SHARED_PCT: AtomicU32 = AtomicU32::new(0);
 static LAST_PRESSURE_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Shared GPU use at or above this is an emergency; between
+/// [`SHARED_ELEVATED_PCT`] and it, elevated pressure.
+const SHARED_EMERGENCY_PCT: u32 = 88;
+const SHARED_ELEVATED_PCT: u32 = 80;
 
 fn classify_pressure(commit_bytes: u64, shared_budget: u64, shared_used: u64) -> u8 {
     let shared_pct = if shared_budget > 0 {
@@ -290,9 +306,9 @@ fn classify_pressure(commit_bytes: u64, shared_budget: u64, shared_used: u64) ->
     } else {
         0
     };
-    if commit_bytes < EMERGENCY_COMMIT_BYTES || shared_pct >= 88 {
+    if commit_bytes < EMERGENCY_COMMIT_BYTES || shared_pct >= SHARED_EMERGENCY_PCT {
         2
-    } else if commit_bytes < ELEVATED_COMMIT_BYTES || shared_pct >= 80 {
+    } else if commit_bytes < ELEVATED_COMMIT_BYTES || shared_pct >= SHARED_ELEVATED_PCT {
         1
     } else {
         0
@@ -330,17 +346,35 @@ pub(crate) fn current_pressure_level() -> u8 {
     }
     let (commit, shared_pct) = sample_pressure(false);
     let futile = now_ms() < FUTILE_UNTIL_MS.load(Ordering::Relaxed);
-    soften_futile(classify_pressure(commit, 100, u64::from(shared_pct)), commit, shared_pct, futile)
+    let futile_shared = now_ms() < FUTILE_SHARED_UNTIL_MS.load(Ordering::Relaxed);
+    soften_futile(
+        classify_pressure(commit, 100, u64::from(shared_pct)),
+        commit,
+        shared_pct,
+        futile,
+        futile_shared,
+    )
 }
 
-/// `level` lowered to elevated when only commit (not shared GPU memory, not
-/// the floor) makes it an emergency and reclaiming has just proved futile.
-fn soften_futile(level: u8, commit_bytes: u64, shared_pct: u32, futile: bool) -> u8 {
-    if level >= 2 && futile && commit_bytes >= FLOOR_COMMIT_BYTES && shared_pct < 88 {
-        1
-    } else {
-        level
+/// `level` lowered to elevated when only commit or shared GPU memory makes it
+/// an emergency and reclaiming has just proved futile. Never below the commit
+/// floor, and never while shared GPU use is at or above
+/// [`FUTILE_SHARED_HARD_PCT`] (a hang is likelier than a reclaim helping).
+fn soften_futile(
+    level: u8,
+    commit_bytes: u64,
+    shared_pct: u32,
+    futile: bool,
+    futile_shared: bool,
+) -> u8 {
+    if level >= 2 && commit_bytes >= FLOOR_COMMIT_BYTES {
+        let soften_commit = futile && shared_pct < SHARED_EMERGENCY_PCT;
+        let soften_shared = futile_shared && shared_pct < FUTILE_SHARED_HARD_PCT;
+        if soften_commit || soften_shared {
+            return 1;
+        }
     }
+    level
 }
 
 pub(crate) fn emergency_pressure() -> bool {
@@ -5298,6 +5332,13 @@ impl Host {
         IN_EMERGENCY.store(true, Ordering::Release);
         let _guard = FlagGuard;
         let commit_before_mb = available_commit_bytes().map_or(0, |b| b >> 20);
+        let shared_before = self.video_memory().map_or(0, |[_, _, budget, used]| {
+            if budget > 0 {
+                ((u128::from(used) * 100) / u128::from(budget)) as u32
+            } else {
+                0
+            }
+        });
         let drained = crate::list::drain_idle();
         crate::list::thin::trim_backs(0);
         trim_preludes_to(0);
@@ -5328,10 +5369,30 @@ impl Host {
         }
         let (commit_after, shared_pct) = sample_pressure(true);
         let commit_after_mb = if commit_after == u64::MAX { 0 } else { commit_after >> 20 };
-        if !force_settle && commit_after_mb.saturating_sub(commit_before_mb) < FUTILE_RECLAIM_BYTES >> 20 {
-            let was = FUTILE_UNTIL_MS.swap(now + FUTILE_BACKOFF_MS, Ordering::Relaxed);
-            if was <= now {
-                tracing::info!(commit_after_mb, "commit reclaim gave nothing back: low commit alone is no emergency for 10 s");
+        if !force_settle {
+            let commit_futile =
+                commit_after_mb.saturating_sub(commit_before_mb) < FUTILE_RECLAIM_BYTES >> 20;
+            if commit_futile {
+                let was = FUTILE_UNTIL_MS.swap(now + FUTILE_BACKOFF_MS, Ordering::Relaxed);
+                if was <= now {
+                    tracing::info!(commit_after_mb, "commit reclaim gave nothing back: low commit alone is no emergency for 10 s");
+                }
+            }
+            // A reclaim wanted for shared GPU memory that left it at or above
+            // the emergency line has not done its job: the next `close` would
+            // only trim everything again 250 ms later. Back off, and let the
+            // 1 s sweep's gentler trims keep working meanwhile.
+            let shared_futile =
+                shared_before >= SHARED_EMERGENCY_PCT && shared_pct >= SHARED_EMERGENCY_PCT - 1;
+            if shared_futile {
+                let was = FUTILE_SHARED_UNTIL_MS.swap(now + FUTILE_BACKOFF_MS, Ordering::Relaxed);
+                if was <= now {
+                    tracing::info!(
+                        shared_before,
+                        shared_pct,
+                        "shared GPU reclaim gave nothing back: shared-driven emergency is elevated pressure for 10 s"
+                    );
+                }
             }
         }
         tracing::warn!(
@@ -5340,6 +5401,7 @@ impl Host {
             drained_idle_lists = drained,
             commit_before_mb,
             commit_after_mb,
+            shared_before,
             shared_pct,
             "emergency GPU/commit reclaim finished"
         );
@@ -13735,11 +13797,17 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::classify_pressure(2 * gib, 8 * gib, 4 * gib), 2);
         assert_eq!(super::classify_pressure(8 * gib, 100, 90), 2);
         // Futile reclaim: commit-only emergency above the floor is elevated.
-        assert_eq!(super::soften_futile(2, 2 * gib, 30, true), 1);
-        assert_eq!(super::soften_futile(2, 2 * gib, 30, false), 2);
-        assert_eq!(super::soften_futile(2, gib / 2, 30, true), 2);
-        assert_eq!(super::soften_futile(2, 2 * gib, 90, true), 2);
-        assert_eq!(super::soften_futile(0, 8 * gib, 0, true), 0);
+        assert_eq!(super::soften_futile(2, 2 * gib, 30, true, false), 1);
+        assert_eq!(super::soften_futile(2, 2 * gib, 30, false, false), 2);
+        assert_eq!(super::soften_futile(2, gib / 2, 30, true, false), 2);
+        assert_eq!(super::soften_futile(2, 2 * gib, 90, true, false), 2);
+        // Shared-driven emergency above the floor, after a futile reclaim, is
+        // elevated until the hard shared line.
+        assert_eq!(super::soften_futile(2, 2 * gib, 90, false, true), 1);
+        assert_eq!(super::soften_futile(2, 2 * gib, 94, false, true), 1);
+        assert_eq!(super::soften_futile(2, 2 * gib, super::FUTILE_SHARED_HARD_PCT, false, true), 2);
+        assert_eq!(super::soften_futile(2, gib / 2, 90, false, true), 2);
+        assert_eq!(super::soften_futile(0, 8 * gib, 0, true, true), 0);
     }
 
     #[test]
