@@ -425,11 +425,80 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
-/// [`title_priority`].
+/// `VICTORY_TITLE_PRIORITY_MAX`: the highest priority the title's threads may
+/// have, in Windows terms (-15 to 15); unset or `off`, as the title sets
+/// them. `0` (normal), `1` (above normal) and `2` (highest) are the useful
+/// ones. A title that asks for `THREAD_PRIORITY_TIME_CRITICAL` (its audio and
+/// timing threads) keeps it.
+fn priority_ceiling() -> Option<i32> {
+    static CEILING: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *CEILING.get_or_init(|| {
+        let spec = std::env::var_os("VICTORY_TITLE_PRIORITY_MAX")?;
+        let spec = spec.to_string_lossy();
+        let spec = spec.trim();
+        if spec.is_empty() || spec.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        match spec.parse::<i32>() {
+            Ok(cap @ -15..=15) => {
+                tracing::info!(
+                    cap,
+                    "the title's threads are capped at this priority (VICTORY_TITLE_PRIORITY_MAX)"
+                );
+                Some(cap)
+            }
+            _ => {
+                tracing::warn!(
+                    spec,
+                    "VICTORY_TITLE_PRIORITY_MAX: expected -15 to 15 (or off); the title's priorities kept"
+                );
+                None
+            }
+        }
+    })
+}
+
+/// [`title_priority`] with the ceiling applied, but never to a time-critical
+/// request: the title's audio runs there.
+fn capped_priority(asked: i32, ceiling: Option<i32>) -> i32 {
+    let priority = title_priority(asked);
+    let time_critical = windows_sys::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL;
+    match ceiling {
+        Some(cap) if priority < time_critical => {
+            let capped = priority.min(cap);
+            if capped != priority {
+                note_capped(asked, priority, capped);
+            }
+            capped
+        }
+        _ => priority,
+    }
+}
+
+/// Says once, in the log, that a title request was actually lowered: without
+/// it a run cannot tell a ceiling that never bit from one that helped.
+fn note_capped(asked: i32, was: i32, now: i32) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            asked,
+            was,
+            now,
+            "a title thread priority was capped (VICTORY_TITLE_PRIORITY_MAX)"
+        );
+    }
+}
+
+/// [`title_priority`], or the ceiling of [`priority_ceiling`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    let priority = if as_set {
+        priority
+    } else {
+        capped_priority(priority, priority_ceiling())
+    };
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
@@ -699,6 +768,21 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn a_priority_ceiling_caps_high_threads_and_keeps_time_critical() {
+        assert_eq!(capped_priority(2, Some(0)), 0);
+        assert_eq!(capped_priority(1, Some(0)), 0);
+        assert_eq!(capped_priority(2, Some(1)), 1);
+        assert_eq!(capped_priority(2, Some(2)), 2);
+        // Idle and lowest stay lowered, not raised to the ceiling.
+        assert_eq!(capped_priority(-15, Some(0)), -1);
+        assert_eq!(capped_priority(-2, Some(0)), -1);
+        // A time-critical request is the title's audio: left alone.
+        assert_eq!(capped_priority(15, Some(0)), 15);
+        // No ceiling: exactly as the title sets them.
+        assert_eq!(capped_priority(2, None), 2);
     }
 
     #[test]
