@@ -1433,6 +1433,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // unchanged since the last pass (skipping ~85% of `mirror()` + `buffer_copy()`!).
         // Explicitly invalidated remap slots bypass `copied_tabled` so they always
         // re-mirror onto the new live buffer immediately.
+        let quick_mirror_on = crate::descriptor::host::quick_mirror();
         let mut skipped = 0u64;
         slots.retain(|&index| {
             let forced = !forced_remirror.is_empty() && forced_remirror.binary_search(&index).is_ok();
@@ -1447,10 +1448,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
                 return false;
             }
             let (expected_key, was_uav) = kept.meta(index);
-            if expected_key != 0
+            if expected_key != 0 && quick_mirror_on
                 && heap
                     .handle(index)
-                    .is_some_and(|h| host.quick_record_matches(index, h, expected_key))
+                    .is_some_and(|h| host.quick_record_matches_unchecked(index, h, expected_key))
             {
                 if was_uav
                     && picked_on

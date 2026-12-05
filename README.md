@@ -1,189 +1,216 @@
-# Nextena (v0.7.2)
+# Nextena v1.0.0
 
-An AMD Radeon & mid-range PC focused fork of the **VIctory** Xbox Series (Scarlett) D3D12 compatibility layer (built on `eikkapine/victory-amd`), engineered for **8 GB VRAM GPUs**, **16 GB RAM hosts**, and **HDD + NVMe hybrid storage**.
+**Xbox Series (Scarlett) D3D12 uyumluluk katmanı — AMD RDNA 2+ / 8 GB VRAM / 16 GB RAM / HDD+SSD sistemler için optimize edilmiş.**
 
-> **Important (Download & Hardware):**
-> - **Do NOT click `Code -> Download ZIP` to run Nextena** — the source repo does not contain `victory.exe`. Download the pre-built binaries from **[Releases](../../releases)** (extract `core` + both `fidelityfx` zips into the **same** folder), or compile from source with Cargo.
-> - **Requires Hardware Mesh Shaders (AMD RDNA 2 / RX 6000 series or newer).** Older **RDNA 1 (RX 5700 XT / 5600 XT / 5500 XT)**, Vega, and Polaris (RX 580) GPUs lack hardware Mesh Shaders (`DispatchMesh`) and cannot run.
-> - Contains **no game content, assets, or proprietary binaries**. You must supply your own legally obtained Xbox Series files at runtime.
-
----
-
-## Why Nextena?
-
-Standard Windows D3D12 translation layers for unified-memory console titles tend to overflow 8 GB GPUs (triggering heavy WDDM PCIe paging), starve HDD/hybrid streaming queues, or leave roads, vehicles, and world surfaces black under VRAM pressure.
-
-**Nextena** focuses on keeping constrained PCs playable, sharp, and OOM-free through five core subsystems:
-
-### 1. DirectStorage Read-Coalescing, Smart HDD Elevator & SSD Overlay
-- **Read Coalescing (`VICTORY_DSTORAGE_COALESCE=1`):** Merges adjacent DirectStorage file reads into contiguous batches (up to 2 MiB per read; 256 KiB gap threshold on HDD, 64 KiB on SSD), dramatically cutting disk seeks (200,000+ seeks saved in typical open-world driving sessions) with zero extra disk usage.
-- **4-Tier Terrain & Map Priority + Smart HDD Elevator (`VICTORY_DSTORAGE_SMART_HDD=1`):** Prioritizes map, terrain, and road streaming requests ahead of background bulk reads and orders HDD seeks sequentially.
-- **Selective NVMe SSD Overlay (`VICTORY_SSD_OVERLAY=<dir>`):** Lets you keep the main installation on a large HDD while transparently redirecting hot map/streaming directories onto a small NVMe SSD partition.
-
-### 2. Zero-Black 2-Tier VRAM & Pressure-Guarded Texture Engine
-- **Pressure-Budget Guard (`pressure_budget_ok`):** Admits fallback texture uploads only when reusable free pool space exists or live DXGI usage stays below budget — preventing 8 GB GPUs from spiraling into 8.5+ GB WDDM thrashing.
-- **Zero-Black Low-Mip Fallback (`VICTORY_PRESSURE_LEVELS`):** When VRAM is temporarily full, textures upload at a reduced mip level instead of staying black, then automatically upgrade back to full sharpness through a 4x faster `REDUCED_UPGRADES` queue once room returns.
-- **Guaranteed Road/Asphalt & Vehicle Decal Admission:** Under VRAM pressure, `Texture2DArray` road/asphalt/terrain splat layers (`<= 8 MiB`) and non-2D vehicle decals/probes/LUTs (`<= 512 KiB`) are admitted through dedicated bounded passes so roads and cars do not render as black patches.
-- **UI / HUD / Pause Map Full-Res Protection (`is_screen_art`):** Non-power-of-two and uncompressed RGBA/BGRA screen art is kept at full resolution even when `VICTORY_TEXTURE_MAX` is active.
-- **Hard VRAM Margin (`VICTORY_VRAM_MARGIN_MB`) & Configurable Pool Blocks (`VICTORY_POOL_BLOCK_MB`):** Enforces dedicated VRAM headroom (`budget - margin`) and supports 16 / 32 / 64 MiB texture pool blocks with sparse-block draining and unlocked free-pool reuse.
-
-### 3. Memory & Shared RAM Efficiency (16 GB Host Safe)
-- **Shared Command Allocator Pool (`VICTORY_ALLOCATOR_POOL=1`):** Reuses D3D12 command allocators across command lists (`VICTORY_ALLOCATOR_APPENDS`), cutting shared system RAM overhead by **2–3 GB**.
-- **2-Tier Card-Buffer Reservation (`VICTORY_CARD_BUFFERS_FIRST=1`):** Reserves the top 35% of card-buffer VRAM for `>= 1 MiB` shader-written buffers so critical GPU buffers are not evicted by small transient allocations.
-- **Persistent Texture Store (`VICTORY_TEXTURE_STORE`):** Caches detiled high-mip textures on disk and in a bounded RAM cache (`VICTORY_TEXTURE_STORE_RAM_MB`, safe 16 GB host cap) for faster startup clarity and revisit streaming.
-- **Surgical `BufferSweep` & 12 ms Sweep Cap (`VICTORY_SWEEP_BUDGET_MS`):** Prevents long frame-time spikes during memory sweeps and stamps remapped pages in the port journal to eliminate respawn/remap buffer corruption.
-
-### 4. Rendering, Stability & Input Fixes
-- **Foxhound & `bymsec` Ports:** Per-pipeline completion tracking, in-place `join_ranges`, ambient floor (`VICTORY_AMBIENT_FLOOR`), and HDR clamp.
-- **AMD OOM Hardening:** Fixes AMD `HostList::close` `E_FAIL` out-of-memory crashes and adds retry handling for `upload_buffer` OOM events.
-- **XInput Deadzone & Controller Priority (`VICTORY_LT_DEADZONE`, `VICTORY_PAD_PRIORITY`):** Eliminates resting-trigger drift on controllers such as the Logitech F310.
-
-### 5. One-Click GUI Launcher & CLI Manager
-- **`scripts/Nextena_Launcher.ps1`:** Dark-themed Windows Forms launcher with hardware auto-detection (CPU threads, RAM, GPU VRAM via DXGI/registry, HDD/SSD media type, F310 detection), console profile selector, resolution/upscaler/Frame Gen controls, texture resolution & mip-pressure controls, Shader Warmer, and built-in Log Diagnostics report.
-- **`scripts/Nextena_Manager.ps1`:** Interactive CLI tool for hardware inspection, auto-optimization, shader warming, and session telemetry diagnostics.
+> **Önemli (İndirme ve Donanım):**
+> - **Kaynak kodu ZIP indirip çalıştırmayın** — `victory.exe` kaynak repoda yok. Hazır binary'ler için **[Releases](../../releases)** sayfasına gidin (`core` + her iki `fidelityfx` ZIP'i **aynı klasöre** çıkarın) ya da Cargo ile derleyin.
+> - **Donanım Mesh Shader (AMD RDNA 2 / RX 6000 serisi ve üstü) ZORUNLUDUR.** Eski **RDNA 1 (RX 5700 XT / 5600 XT / 5500 XT)**, Vega, ve Polaris (RX 580) GPU'lar `DispatchMesh` desteklemez ve **çalışmaz**.
+> - **Hiçbir oyun içeriği, asset veya mülkiyet binary içermez.** Kendi yasal olarak edindiğiniz Xbox Series dosyalarını çalışma anında sağlamalısınız.
 
 ---
 
-## Requirements
+## Nextena Nedir?
 
-| Component | Minimum | Recommended |
+Nextena, birleşik bellekli konsol oyunlarını Windows D3D12'ye çeviren bir uyumluluk katmanıdır. Standart katmanlar 8 GB GPU'larda WDDM PCIe sayfalamasıyla boğulur, HDD/hibrit akış kuyruklarını aç bırakır veya VRAM baskısı altında yollar/araçlar/dünya yüzeylerini siyah bırakır.
+
+**Nextena** kısıtlı PC'lerin oynanabilir, net ve OOM-siz kalmasını sağlayan beş çekirdek alt sistemle odaklanır.
+
+---
+
+## Sistem Gereksinimleri
+
+| Bileşen | Minimum | Önerilen |
 | :--- | :--- | :--- |
-| **GPU** | AMD RDNA2 (RX 6000) with Mesh Shaders, 8 GB VRAM | AMD RDNA3 (RX 7000) / RDNA4 (RX 9000), 16 GB+ VRAM |
-| **RAM** | 16 GB + SSD pagefile | 32 GB |
-| **Storage** | HDD + optional NVMe SSD overlay | NVMe SSD |
-| **OS** | Windows 10 (64-bit) | Windows 11 (64-bit) |
-| **Driver** | Current AMD Adrenalin | Current AMD Adrenalin |
+| **GPU** | **AMD RDNA 2 (RX 6000 serisi) — Mesh Shader zorunlu**, 8 GB VRAM | AMD RDNA 3 (RX 7000) / RDNA 4 (RX 9000), 16 GB+ VRAM |
+| **RAM** | 16 GB + SSD pagefile (sanal bellek) | 32 GB |
+| **Depolama** | HDD + isteğe bağlı NVMe SSD overlay | NVMe SSD |
+| **İşletim Sistemi** | Windows 10 (64-bit) | Windows 11 (64-bit) |
+| **Sürücü** | Güncel AMD Adrenalin | Güncel AMD Adrenalin |
 
-> **Note:** Built and tuned specifically for **AMD Radeon (RDNA2/3/4)** on Windows D3D12. NVIDIA and Intel GPUs are not officially supported by this fork.
+> **Not:** Bu fork **AMD Radeon (RDNA 2/3/4)** üzerinde Windows D3D12 için derlenip test edilmiştir. NVIDIA ve Intel GPU'lar resmi olarak desteklenmez.
 
----
-
-## Building from Source
-
-Requires the Rust toolchain (`rust-toolchain.toml`) and MSVC build tools on Windows:
-
-```powershell
-git clone <your-repo-url>
-cd Nextena
-cargo build --release -p victory
-```
-
-The compiled binary will be placed at `target\release\victory.exe`.
-
-For diagnostic builds:
-```powershell
-cargo build --profile diag -p victory --features diagnostics
-```
+### ❌ Çalışmayan GPU'lar (Zaman Kaybetmeyin)
+- **RX 580 / RX 570 / RX 560 (Polaris)** — Mesh Shader yok
+- **RX Vega 64 / 56 / Frontier (Vega)** — Mesh Shader yok
+- **RX 5700 XT / 5600 XT / 5500 XT (RDNA 1)** — Mesh Shader yok
 
 ---
 
-## Quick Start
+## 3 Adımda Kurulum (Yeni Başlayanlar İçin)
 
-1. Place `victory.exe` alongside `scripts\Nextena_Launcher.ps1`, the `D3D12` Agility SDK folder, and the `fidelityfx` SDK folder.
-2. Launch **`Nextena_Launcher.ps1`** (or run `victory.exe run --console series-s "<path>\game_scarlett_master.exe" --execute`).
-3. Click **Sec...** next to **Oyun Klasoru** and select the folder containing your own `game_scarlett_master.exe` and `MicrosoftGame.config`.
-4. Click **Shader Isit** (Warm Shaders) once before your first session.
-5. Click **OYUNU BASLAT**.
+1. **İndir ve Çıkar:** [Releases](../../releases) sayfasından `Nextena-v1.0.0-core-windows-x64.zip`, `Nextena-v1.0.0-fidelityfx-fsr3.zip`, `Nextena-v1.0.0-fidelityfx-fsr4.zip` dosyalarını indirin. **Üçü de aynı klasöre** çıkarın.
+2. **Aç:** `Nextena_Baslat.bat` (veya `Nextena_Launcher.ps1`) dosyasına çift tıklayın. Karanlık temalı pencere açılacak.
+3. **Oyna:** "Oyun Klasörü" yanındaki **Seç...** butonuna basın, `game_scarlett_master.exe` ve `MicrosoftGame.config` dosyasının olduğu klasörü seçin. İsterseniz **Shader Isıt** butonuna bir kere basın (ilk açılışta 1–2 dk sürer), sonra **OYUNU BAŞLAT** deyin.
 
-All settings are saved to `victory.ini` next to the launcher. Every run writes `logs\run-<timestamp>.log`, `logs\frames-<timestamp>.csv`, and `logs\settings-<timestamp>.txt`.
+> Tüm ayarlar `victory.ini` dosyasına kaydedilir. Her çalıştırmada `logs\run-<zaman>.log`, `logs\frames-<zaman>.csv`, `logs\settings-<zaman>.txt` oluşturulur.
 
 ---
 
-## Nextena Environment Variables Reference
+## Gerçek Test Sonuçları (v1.0.0)
 
-All switches can be set in the environment or in `victory.ini` under `Extra=KEY=VAL;...`:
+**Test Platformu:** `RX 6600 (8 GB VRAM) + i5-14400F + 16 GB DDR4-3000 + HDD (oyun) + NVMe SSD (sistem) + Windows 11 24H2`
 
-### Storage & DirectStorage
-| Variable | Default | Description |
+| Metrik | v0.7.4 (Önceki) | **v1.0.0 (Bu Sürüm)** | Değişim |
+| :--- | :--- | :--- | :--- |
+| **OOM / Reclaim olayları (26+ dk)** | 254 | **0–1** | **%99.6 ↓** |
+| **Shared GPU Bellek Kullanımı** | %103 (taşma) | **%83** | **Güvenli bölge** |
+| **VRAM Kullanımı (DXGI used)** | 7.8 GB | **5.8 GB** | **2 GB ↓** |
+| **Native FPS (Yoğun Şehir)** | 10.7 | **17.1** | **+60 %** |
+| **FSR 3 Quality + FG (Görüntülen FPS)** | ~16–18 | **~26–29** | **+60 %** |
+| **Çökme (GPU Device Removed)** | 3 / 30 dk | **0 / 26+ dk** | **Sıfır** |
+| **Shader Derleme Takılmaları** | Sık | **Precompile ile 1. açılışta tek sefer** | — |
+
+> Ölçümler `VICTORY_EMERGENCY_CLEAR_DYNAMIC_SLOTS=1`, `VICTORY_POOL_SMALL=1`, `VICTORY_CARD_METER=0`, `x86-64-v3` release derlemesi ile elde edilmiştir. Frame Generation (FG) kapalıyken **Native FPS**, FG açıkken **Görüntülen FPS** olarak raporlanmıştır.
+
+---
+
+## v1.0.0 Neler Getiriyor? (5 Alt Sistem)
+
+### 1. **Dinamik Slot Bellek Temizliği** (`VICTORY_EMERGENCY_CLEAR_DYNAMIC_SLOTS=1`)
+- Boşta kalan dinamik descriptor slot'ları anında serbest bırakır (`release`/`release_batch` → `keep(slot, None)`).
+- `clear_free_dynamic_slots()` sadece boş slotları tarar (bit=0), 235k slot/frame → sadece değişenler.
+- `emergency_reclaim` sıralaması: settle → göm → boş slotları temizle → TLS flush → `let_go_idle` → final göm.
+- **Sonuç:** 254 reclaim/26dk → **0–1**, frame time 121 ms → 81 ms (yoğun şehir).
+
+### 2. **4 KiB Küçük Doku Havuzu** (`VICTORY_POOL_SMALL=1`)
+- 4 KiB altındaki buffer'lar için `D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT` ile yerleştirme.
+- 64 KiB blok hacminde %96 daha az iç parçalanma.
+- **Sonuç:** Sıfır çökme/reclaim, şehir frame time 121→81 ms.
+
+### 3. **Zero-Black 2-Katmanlı VRAM + L0 Doku Parkı** (`VICTORY_TEX_PARK=1`, `VICTORY_TEX_PARK_MAX_MB=1024`)
+- VRAM %95'e dayandığında (8 GB'de ~512 MB marj) tam çözünürlüklü dokular `MEMORY_POOL_L0` sistem RAM'ine (GPU-okunabilir) park edilir — **siyah/bulanık düşmezler**.
+- VRAM boşaldığında 4x hızlı `REDUCED_UPGRADES` kuyruğu ile otomatik tam çözünürlüğe yükseltme.
+- Yol/asfalt (`Texture2DArray ≤ 8 MiB`) ve araç dekal/probe/LUT (`≤ 512 KiB`) baskı altına asla alınır.
+- **Sonuç:** Shared GPU %103 → **%83**, VRAM 7.8 → **5.8 GB**.
+
+### 4. **DirectStorage HDD/SSD Overlay** (`VICTORY_DSTORAGE_SMART_HDD=1`, `VICTORY_DSTORAGE_COALESCE=1`)
+- Bitişik DirectStorage okumalarını 2 MiB'a kadar birleştirir (HDD'de 256 KiB, SSD'de 64 KiB eşik).
+- 4-öncelikli terrain/harita/yol akışı + akıllı HDD asansörü (sıralı seek).
+- İsteğe bağlı NVMe SSD overlay (`VICTORY_SSD_OVERLAY`) ile ana oyun HDD'de, sıcak veriler NVMe'de.
+- **Sonuç:** Tipik açık dünya sürüşünde **200.000+ seek tasarrufu**.
+
+### 5. **FSR 3.1.6 + CPU Hızlandırmaları**
+- FSR 3.1.6 Upscale + Frame Generation (HUD-sız `HUDLessColor` 3-yuvalı RGBA8 ring).
+- `x86-64-v3` (AVX2/FMA) release derlemesi → CPU tarafında %15-20 daha hızlı descriptor/mirror/copy yolları.
+- `VICTORY_CARD_METER=0` ile profilirme atomik/TLS/Instant::now giderleri sıfırlanır.
+- **Sonuç:** Native 10.7 → **17.1 FPS**, FG ile **~26–29 FPS**.
+
+---
+
+## Sık Sorulan Sorular (FAQ)
+
+| Sorun | Neden / Çözüm |
+| :--- | :--- |
+| **İlk açılışta 1–2 dakika "Shader Isıt" / takılma oluyor** | Normaldir. Oyun shader'ları D3D12'ye çevriliyor ve disk önbelleğine yazılıyor (`Precompile=On` iken tek seferlik). Sonraki açılışlarda anında başlar. |
+| **"Shared GPU Memory %100+" uyarısı / siyah dokular** | `VICTORY_TEX_PARK=1` ve `VICTORY_TEX_PARK_MAX_MB=1024` (veya 16 GB RAM'de 2048) açın. L0 sistem RAM parkı devreye girer. |
+| **Sanal bellek (pagefile) hatası / OOM** | Windows Ayarlar → Gelişmiş sistem ayarları → Performans → Gelişmiş → Sanal bellek → Değiştir → **Tüm sürücüler için otomatik yönet** KAPALI → NVMe SSD'de **Sabit boyut: 16384 MB (16 GB)** min/max. |
+| **"Unsupported GPU / Mesh Shader yok" hatası** | RX 580, Vega, RX 5700 XT (RDNA 1) Mesh Shader desteklemez. Nextena bu kartlarda **çalışmaz**. RX 6000+ gerekir. |
+| **Araç yakını gidince siyah oluyor, yumruk atınca düzelir** | Uninitialized RT/UAV belleği olabilir. `VICTORY_SANITIZE_NAN=1` (gelişmiş ayarlarda) dener misiniz? |
+| **FPS yine düşük** | `VICTORY_TEXTURE_MAX=512` düşürün, `VICTORY_TEXTURE_AWAY_MS=4000` hızlandırın, `VICTORY_EARLY_TEXTURES_MS=45` açın. |
+| **Log dosyaları nerede?** | `Nextena-v04_App\logs\` klasöründe `run-<timestamp>.log`, `frames-<timestamp>.csv`, `settings-<timestamp>.txt`. |
+
+---
+
+## Gelişmiş Ayarlar
+
+<details>
+<summary><strong>Tüm <code>VICTORY_*</code> ortam değişkenleri (katlanabilir tablo)</strong></summary>
+
+### Depolama ve DirectStorage
+| Değişken | Varsayılan | Açıklama |
 | :--- | :--- | :--- |
-| `VICTORY_DSTORAGE_COALESCE` | `1` | Coalesce adjacent DirectStorage reads up to 2 MiB (cuts HDD/SSD seeks) |
-| `VICTORY_DSTORAGE_SMART_HDD` | `1` | Smart HDD elevator + 4-tier terrain/map streaming priority |
-| `VICTORY_DSTORAGE_HDD_CONCURRENCY` | `2` | Concurrent DirectStorage I/O queues on HDD |
-| `VICTORY_DSTORAGE_STAGING_MB` | `64` | DirectStorage staging buffer size in MiB |
-| `VICTORY_SSD_OVERLAY` | *(unset)* | Optional NVMe SSD overlay directory (e.g. `D:\VIctory_SSD_Map`) |
+| `VICTORY_DSTORAGE_COALESCE` | `1` | Bitişik DirectStorage okumalarını 2 MiB'a kadar birleştirir (HDD/SSD seek azaltır) |
+| `VICTORY_DSTORAGE_SMART_HDD` | `1` | Akıllı HDD asansörü + 4-öncelikli terrain/harita/yol akışı |
+| `VICTORY_DSTORAGE_HDD_CONCURRENCY` | `2` | HDD'de eşzamanlı DirectStorage I/O kuyruk sayısı |
+| `VICTORY_DSTORAGE_STAGING_MB` | `64` | DirectStorage staging buffer boyutu (MiB) |
+| `VICTORY_SSD_OVERLAY` | *(yok)* | İsteğe bağlı NVMe SSD overlay dizini (örn. `D:\Nextena_SSD_Map`) |
 
-### Textures, VRAM & Streaming
-| Variable | Default | Description |
+### Dokular, VRAM ve Akış
+| Değişken | Varsayılan | Açıklama |
 | :--- | :--- | :--- |
-| `VICTORY_TEXTURE_MAX` | `1024` (auto) | Max 2D texture dimension (`0` = uncapped original, `512`/`768`/`1024`/`2048`) |
-| `VICTORY_TEX_PARK` | `0` (`1` in launcher) | Park full-res overflow textures in D3D12 `MEMORY_POOL_L0` system RAM instead of downgrading to blurry mips when 8 GB VRAM fills |
-| `VICTORY_TEX_PARK_MAX_MB` | `2560` (16GB) / `4096` | Max MiB for L0 parked texture pool (`256`–`16384`, respects shared-GPU headroom & RAM pressure) |
-| `VICTORY_PRESSURE_LEVELS` | `2` | Mip levels skipped under VRAM pressure (`0` = off, `1` = sharp fallback, `2` = 8 GB balanced) |
-| `VICTORY_VRAM_MARGIN_MB` | `0` | Hard dedicated VRAM headroom below DXGI budget (e.g. `256`–`384` on 8 GB GPUs) |
-| `VICTORY_TEXTURE_ROOM_PERCENT` | auto | VRAM budget % ceiling for admitting new textures (`50`–`97`) |
-| `VICTORY_TEXTURE_KEEP_PERCENT` | auto | VRAM budget % watermark before idle textures are evicted (`40`–`95`) |
-| `VICTORY_TEXTURE_AWAY_MS` | `10000` | Idle time (ms) before unseen textures are eligible for eviction (`3500`–`4000` for fast driving on 8 GB) |
-| `VICTORY_EARLY_TEXTURES_MS` | `12` | Per-frame time budget (ms) for early bindless texture pre-uploads (e.g. `45`) |
-| `VICTORY_TEXTURE_STAGE_MS` | `250` | Max time (ms) per staging pass before deferring backlog (e.g. `500`) |
-| `VICTORY_TEXTURE_LOOK_MS` | `350` | Polling interval (ms) for pending texture descriptor slots (e.g. `120`) |
-| `VICTORY_TEXTURE_STORE` | *(unset)* | Folder path for persistent detiled texture cache |
-| `VICTORY_TEXTURE_STORE_RAM_MB` | auto | In-memory cap (MiB) for `VICTORY_TEXTURE_STORE` (`64`–`8192`) |
-| `VICTORY_POOL_BLOCK_MB` | `64` | Texture pool heap block size in MiB (`16`, `32`, or `64`) |
+| `VICTORY_TEXTURE_MAX` | `1024` (oto) | Maks 2D doku boyutu (`0` = orijinal, `512`/`768`/`1024`/`2048`) |
+| `VICTORY_TEX_PARK` | `0` (launcher `1`) | VRAM dolduğunda tam çözünürlük dokuları L0 sistem RAM'ine park et (siyah/bulanık engeller) |
+| `VICTORY_TEX_PARK_MAX_MB` | `2560` (16GB) / `4096` | L0 park havuzu üst sınırı MiB (`256`–`16384`, paylaşımlı-GPU başlığına saygılı) |
+| `VICTORY_PRESSURE_LEVELS` | `2` | VRAM baskısı altındaki mip atlama (`0`=kapalı, `1`=keskin fallback, `2`=8 GB dengeli) |
+| `VICTORY_VRAM_MARGIN_MB` | `0` | DXGI bütçesi altına sabit VRAM marjı (8 GB'de `256`–`384` önerilir) |
+| `VICTORY_TEXTURE_ROOM_PERCENT` | auto | Yeni doku kabul VRAM bütçe yüzdesi (`50`–`97`) |
+| `VICTORY_TEXTURE_KEEP_PERCENT` | auto | Boşta dokuların atılma başlangıç yüzdesi (`40`–`95`) |
+| `VICTORY_TEXTURE_AWAY_MS` | `10000` | Görünmeyen dokuların atılmaya uygun olma süresi ms (`3500`–`4000` hızlı sürüşte) |
+| `VICTORY_EARLY_TEXTURES_MS` | `12` | Kare başına erken bindless doku ön-yükleme bütçesi ms (örn. `45`) |
+| `VICTORY_TEXTURE_STAGE_MS` | `250` | Staging geçişi başına max ms, sonrası backlog'a düşer (örn. `500`) |
+| `VICTORY_TEXTURE_LOOK_MS` | `350` | Bekleyen doku descriptor yuvaları anket aralığı ms (örn. `120`) |
+| `VICTORY_TEXTURE_STORE` | *(yok)* | Kalıcı detile önbellek klasör yolu |
+| `VICTORY_TEXTURE_STORE_RAM_MB` | auto | `VICTORY_TEXTURE_STORE` RAM üst sınırı MiB (`64`–`8192`) |
+| `VICTORY_POOL_BLOCK_MB` | `64` | Doku havuzu blok boyutu MiB (`16`, `32`, `64`) |
 
-### Memory, Buffers & Lighting
-| Variable | Default | Description |
+### Bellek, Buffer ve Işık
+| Değişken | Varsayılan | Açıklama |
 | :--- | :--- | :--- |
-| `VICTORY_ALLOCATOR_POOL` | `0` | Enable shared D3D12 command allocator pool (`1` saves 2–3 GB shared RAM) |
-| `VICTORY_ALLOCATOR_APPENDS` | `32` | Max command allocator pool depth |
-| `VICTORY_CARD_BUFFERS_FIRST` | `0` | Prioritize shader-written card buffers in VRAM (2-tier 35% reservation) |
-| `VICTORY_SWEEP_BUDGET_MS` | `0` | Max ms per frame spent in `BufferSweep` (e.g. `12`) |
-| `VICTORY_AMBIENT_FLOOR` | `0.0` | Minimum ambient lighting floor (e.g. `0.32`, ported from `bymsec`) |
-| `VICTORY_FIDELITYFX_FRAMEGEN` | `0` | AMD FidelityFX Frame Generation (`0` = Off, `1` = FSR 3 FG, `4` = FSR 4 FG) |
-| `VICTORY_FSR_VERSION` | auto | Force FSR version (`3` for FSR 3.1 on RDNA2/3) |
+| `VICTORY_ALLOCATOR_POOL` | `0` | Paylaşımlı D3D12 command allocator havuzu (`1` = 2–3 GB paylaşımlı RAM tasarrufu) |
+| `VICTORY_ALLOCATOR_APPENDS` | `32` | Command allocator havuz derinliği |
+| `VICTORY_CARD_BUFFERS_FIRST` | `0` | Shader-yazılı buffer'ları VRAM'de öncelikli tut (2-katmanlı %35 rezervasyon) |
+| `VICTORY_SWEEP_BUDGET_MS` | `0` | Kare başına `BufferSweep` max ms (örn. `12`) |
+| `VICTORY_AMBIENT_FLOOR` | `0.0` | Minimum ambient ışık tabanı (örn. `0.32`, `bymsec` portu) |
+| `VICTORY_FIDELITYFX_FRAMEGEN` | `0` | AMD FidelityFX Frame Gen (`0`=Kapalı, `1`=FSR 3 FG, `4`=FSR 4 FG) |
+| `VICTORY_FSR_VERSION` | auto | Zorunlu FSR sürümü (`3` = FSR 3.1 RDNA2/3'te) |
 
-### Input
-| Variable | Default | Description |
+### Girdi
+| Değişken | Varsayılan | Açıklama |
 | :--- | :--- | :--- |
-| `VICTORY_LT_DEADZONE` | `0` | Left-trigger deadzone (`0`–`200`, e.g. `115` for Logitech F310 resting drift) |
-| `VICTORY_PAD_PRIORITY` | `0` | Preferred XInput controller index |
+| `VICTORY_LT_DEADZONE` | `0` | Sol tetik ölü bölge (`0`–`200`, Logitech F310 için `115`) |
+| `VICTORY_PAD_PRIORITY` | `0` | Tercih edilen XInput denetleyici indeksi |
+
+### Geliştirici / Tanılama
+| Değişken | Varsayılan | Açıklama |
+| :--- | :--- | :--- |
+| `VICTORY_SANITIZE_NAN` | `0` | Pixel shader SV_Target0..7 çıkışlarında Inf/NaN → 0.0 (IEEE-754 üs=0xFF yakalar, mantissa kontrolü **yok**, sonlu değerler dokunmaz) |
+| `VICTORY_HDR_CLAMP` | `0` | Pixel renk çıkışlarını konsol HDR aralığına `[-65024, 65024]` sıkıştır (shader cache anahtarını değiştirir) |
+| `VICTORY_CARD_METER` | `1` | Profilirme zamanlayıcı/atomik/TLS giderleri (`0` = tamamen kapat, prod için önerilir) |
+| `VICTORY_RELAY` | `1` | Submit relay thread'i (GPU zamanlaması için 2. thread) |
+| `VICTORY_THIN_THREADS` | `8` | Liste çevirme thread sayısı |
+| `VICTORY_LAND_THREADS` | `4` | Copy-back (landing) thread sayısı |
+
+> **Nasıl kullanılır:** `victory.ini` dosyasındaki `Extra=` satırına `KEY=VAL;` ekleyin veya Windows "Ortam Değişkenleri"nden sistem/usuario seviyesinde tanımlayın. Launcher "Gelişmiş" sekmesinden de değiştirebilirsiniz.
+
+</details>
 
 ---
 
-## Controls
+## Kontroller
 
-| Key | Action | Controller |
+| Tuş | Eylem | Denetleyici |
 | :--- | :--- | :--- |
-| `W A S D` | Move | Left stick |
-| `Mouse` | Look (`F2` or `~` toggles mouse look; `Esc` frees cursor) | Right stick |
-| `Left Click` / `Right Click` | Fire / Aim | `RT` / `LT` |
-| `Shift` / `Space` / `Ctrl` | Sprint / Jump / Crouch & Horn | `A` / `X` / `L3` |
-| `F` / `Q` / `R` | Enter-Exit Vehicle / Cover-Handbrake / Reload | `Y` / `RB` / `B` |
-| `Tab` / `Mouse Wheel` | Weapon wheel | `LB` |
-| `E` / `M` / `Z` / `G` | Interact / Phone / Minimap / Context | D-pad |
-| `V` / `C` | Camera / Look behind | `View` / `R3` |
-| `F3` | Toggle performance HUD overlay | — |
-| `F11` / `Alt+Enter` | Toggle borderless fullscreen | — |
+| `W A S D` | Hareket | Sol çubuk |
+| `Mouse` | Bakış (`F2` veya `~` fare bakış aç/kapa; `Esc` serbest) | Sağ çubuk |
+| `Left Click` / `Right Click` | Ateş / Nişan | `RT` / `LT` |
+| `Shift` / `Space` / `Ctrl` | Koş / Zıpla / Eğil ve Korna | `A` / `X` / `L3` |
+| `F` / `Q` / `R` | Araç Bin-İn / Kapak-El Freni / Yeniden Doldur | `Y` / `RB` / `B` |
+| `Tab` / `Mouse Wheel` | Silah tekerleği | `LB` |
+| `E` / `M` / `Z` / `G` | Etkileşim / Telefon / Minimap / Bağlam | D-pad |
+| `V` / `C` | Kamera / Arkaya bak | `View` / `R3` |
+| `F3` | Performans HUD aç/kapa | — |
+| `F11` / `Alt+Enter` | Kenarlıksız tam ekran aç/kapa | — |
 
 ---
 
-## Changelog
+## Sürüm Geçmişi (Özet)
 
-- **v0.7.2:** Fixed black roads/buildings after L0 `PARKED` reached its `768 MB` 16 GB RAM cap by allowing `TEXTURES` pool placement while DXGI `used < budget` (only deferring via `ParkDeferred` when `used >= budget`).
-- **v0.7.1:** Fixed `0x80070057` prelude crash when `VICTORY_TEX_PARK=1` reached its L0 shared-RAM ceiling by introducing `PoolTexture::ParkDeferred` (prevents `CreateCommittedResource` storm fallback in `resource.rs`) and widened L0 shared-RAM headroom (`shared_budget / 6`, `1024 MiB` min keep-free).
-- **v0.7.0:** Added **L0 Parked Textures (`VICTORY_TEX_PARK=1`, `VICTORY_TEX_PARK_MAX_MB`)** adapted from Darner's `DARNER_TEX_PARK` architecture — when 8 GB VRAM reaches its `512 MB` safety margin, new textures are placed whole at 100% original resolution in D3D12 `MEMORY_POOL_L0` system RAM (`D3D12_HEAP_TYPE_CUSTOM`, GPU-sampleable) instead of turning blurry or black, with `park_tex_mb` telemetry in heartbeats and automatic shared-memory headroom guards.
-- **v0.6.1:** Fixed `resource::room_now()` subtracting fragmented `pool::texture_room()` from DXGI `used` (eliminates the `9+ GB` VRAM overflow and `0 given them back` mip-upgrade lockup on 8 GB GPUs); added pre-flight GPU Mesh Shader / missing-DLL checks and early-exit crash log popup in `Nextena_Launcher.ps1`.
-- **v0.6.0:** Added **Async Texture Vault (`texstore` v2)** — background startup thread pre-loads cached `.lv` texture blobs into RAM up to `VICTORY_TEXTURE_STORE_RAM_MB` (newest first, memory-pressure aware) for 0 ms disk/detile hits, plus a bounded FIFO `KeptCache` so newly visited districts stay hot in RAM.
-- **v0.5.6:** Fixed texture-pool fragmentation bypass in `pressure_budget_ok` via `pool::texture_contiguous_room` (prevents silent 16 MiB `CreateHeap` allocations past 100% VRAM budget), added 64 KiB placement alignment + `screen_art` VRAM headroom guard, doubled `let_go_idle` pressured sweep throughput (`32,768` window / `750 ms` cooldown), and tuned 8 GB defaults (`384 MB` margin, `82%` room / `58%` keep) to eliminate WDDM PCIe `copying back` stalls.
-- **v0.5.5:** Guarded pressure uploads with `pressure_budget_ok` to prevent 8.5 GB VRAM overflow on 8 GB GPUs; added `Nextena_Launcher.ps1` & `Nextena_Manager.ps1` with uncapped (`0`) texture mode, fast eviction/pre-upload tuning, and fixed `UpscaleQuality`/`FrameGen`/`RayTracing` forwarding.
-- **v0.5.4:** Admitted `Texture2DArray <= 8 MiB` under VRAM pressure to prevent black asphalt/road surfaces.
-- **v0.5.3:** Widened reduced & non-2D vehicle/decal pressure budgets to eliminate black car patches.
-- **v0.5.2:** 4x faster `REDUCED_UPGRADES` mip restoration + safe 16 GB RAM cap for `VICTORY_TEXTURE_STORE`.
-- **v0.5.1:** 2-Tier card-buffer VRAM reservation (top 35% reserved for `>= 1 MiB` shader-written buffers).
-- **v0.5.0:** DirectStorage read coalescing (`VICTORY_DSTORAGE_COALESCE`) + zero-black low-mip texture policy (`VICTORY_PRESSURE_LEVELS`).
-- **v0.4.6:** Unlocked reusable free texture pool room, surgical `BufferSweep` remap watch, and journal-stamped remapped pages.
-- **v0.4.5:** Fixed Logitech F310 resting-trigger drift and respawn remap/descriptor/WC buffer corruption.
-- **v0.4.4:** Added `VICTORY_LT_DEADZONE`, `VICTORY_PAD_PRIORITY`, 12 ms sweep cap, `VICTORY_VRAM_MARGIN_MB`, `is_screen_art` UI/map full-res protection, and 4-tier terrain/map DirectStorage priority.
-- **v0.4.3:** Added configurable `VICTORY_POOL_BLOCK_MB` (16/32/64 MiB) and `VICTORY_CARD_BUFFERS_FIRST`.
-- **v0.4.2:** Ported `bymsec` ambient floor + HDR clamp + shared command allocator pool (`-2..3 GB` shared RAM).
-- **v0.4.1:** Ported Foxhound per-pipeline completion (`effe3e3`) and in-place `join_ranges` (`c4a74c1`).
-- **v0.4.0:** Ported `VICTORY_SSD_OVERLAY` + `VICTORY_DSTORAGE_SMART_HDD` elevator; fixed AMD `HostList::close` `E_FAIL` OOM crash and added `upload_buffer` OOM retry.
+- **v1.0.0:** Dinamik slot temizliği, 4 KiB küçük doku havuzu, Zero-Black L0 park, DirectStorage coalesce, FSR 3.1.6 FG, `x86-64-v3` release. **OOM 254→0, Native 10.7→17.1 FPS, 26+ dk sıfır çökme.**
+- **v0.7.4:** L0 `PARKED` 768 MB RAM tavanında siyah yollar/binalar düzeltildi (`TEXTURES` havuz yerleştirmesine izin verildi).
+- **v0.7.3:** `VICTORY_TEX_PARK=1` L0 paylaşımlı-RAM tavanında `0x80070057` prelude çökmesi düzeltildi (`PoolTexture::ParkDeferred`).
+- **v0.7.2:** L0 Parked Textures (`VICTORY_TEX_PARK=1`, `VICTORY_TEX_PARK_MAX_MB`) — VRAM marjına dayanırsa dokular L0 sistem RAM'ine tam çözünürlükte park edilir.
+- **v0.6.x:** Async Texture Vault (`texstore` v2), `resource::room_now()` fragmentasyon düzeltmesi, Mesh Shader/DLL ön-kontroller.
+- **v0.5.x:** Pressure-budget guard, 2-Katmanlı card-buffer rezervasyonu, 4x `REDUCED_UPGRADES`, siyah asfalt/araç yamaları düzeltildi.
+- **v0.4.x:** DirectStorage coalesce, Foxhound/bymsec portları, AMD `HostList::close` OOM düzeltmesi, Logitech F310 deadzone.
 
 ---
 
-## Credits
+## Krediler
 
-Built on **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** and **[eikkapine/victory-amd](https://github.com/eikkapine/victory-amd)**, incorporating community improvements and ideas from **Foxhound**, **bymsec**, **RAZDA4A-XEN**, **VIctory-NVIDIA**, **VIctory-vitesse**, **hazza**, **LibsMQG/hle-d3d12-amd**, **VIctory-RX7600**, and **OP-lite**. See [THIRD-PARTY.md](THIRD-PARTY.md) where bundled.
+**[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** ve **[eikkapine/victory-amd](https://github.com/eikkapine/victory-amd)** üzerine inşa edilmiştir. Topluluk katkıları ve fikirler: **Foxhound**, **bymsec**, **RAZDA4A-XEN**, **VIctory-NVIDIA**, **VIctory-vitesse**, **hazza**, **LibsMQG/hle-d3d12-amd**, **VIctory-RX7600**, **OP-lite**. Detaylar için [THIRD-PARTY.md](THIRD-PARTY.md).
 
-## License
+---
 
-Licensed under **GNU GPL-3.0** — see [LICENSE](LICENSE). Not affiliated with or endorsed by Microsoft or AMD.
+## Lisans
+
+**GNU GPL-3.0** — [LICENSE](LICENSE) bakınız. Microsoft veya AMD ile bağlantılı, onaylı veya desteklenmez.

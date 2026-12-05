@@ -30,6 +30,17 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Whether card meter (Phase 2 timer overhead) is enabled.
+/// Defaults ON when profiling is active; `VICTORY_CARD_METER=0` disables
+/// `Instant::now()` / TLS / atomic overhead in hot paths entirely.
+#[inline(always)]
+pub(crate) fn card_meter_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_CARD_METER").is_none_or(|v| v != "0")
+    })
+}
+
 pub(crate) mod t {
     pub(crate) const SUB_TOTAL: usize = 0;
     pub(crate) const SUB_LOCK_WAIT: usize = 1;
@@ -387,7 +398,7 @@ pub(crate) struct Span {
 
 #[inline(always)]
 pub(crate) fn span(slot: usize) -> Span {
-    if on() {
+    if on() && card_meter_on() {
         Span { slot: Some((slot, Instant::now())) }
     } else {
         Span { slot: None }
@@ -417,7 +428,7 @@ impl Drop for Span {
 
 #[inline(always)]
 pub(crate) fn record_time(slot: usize, elapsed_us: u64) {
-    if on() {
+    if on() && card_meter_on() {
         TIMER_NS[slot].fetch_add(elapsed_us.saturating_mul(1000), Relaxed);
         TIMER_CALLS[slot].fetch_add(1, Relaxed);
     }
@@ -425,7 +436,7 @@ pub(crate) fn record_time(slot: usize, elapsed_us: u64) {
 
 #[inline(always)]
 pub(crate) fn add_calls(slot: usize, calls: u64) {
-    if on() {
+    if on() && card_meter_on() {
         TIMER_CALLS[slot].fetch_add(calls, Relaxed);
     }
 }
@@ -437,7 +448,7 @@ pub(crate) fn inc(counter: usize) {
 
 #[inline(always)]
 pub(crate) fn inc_by(counter: usize, delta: u64) {
-    if !on() || delta == 0 {
+    if !on() || !card_meter_on() || delta == 0 {
         return;
     }
     let _ = TLS.try_with(|t| {
@@ -454,7 +465,7 @@ pub(crate) fn inc_by(counter: usize, delta: u64) {
 
 #[inline(always)]
 pub(crate) fn flush_tls() {
-    if !on() {
+    if !on() || !card_meter_on() {
         return;
     }
     let _ = TLS.try_with(|t| t.flush());
@@ -462,6 +473,9 @@ pub(crate) fn flush_tls() {
 
 #[inline(always)]
 fn note_lock_acq(id: usize) {
+    if !on() || !card_meter_on() {
+        return;
+    }
     let _ = TLS.try_with(|t| {
         let cell = &t.lock_acq[id];
         cell.set(cell.get() + 1);
@@ -476,7 +490,7 @@ fn note_lock_acq(id: usize) {
 
 #[inline(always)]
 pub(crate) fn lock_mutex<'a, T>(id: usize, m: &'a Mutex<T>) -> MutexGuard<'a, T> {
-    if !on() {
+    if !on() || !card_meter_on() {
         return m.lock().unwrap_or_else(|e| e.into_inner());
     }
     note_lock_acq(id);
@@ -495,7 +509,7 @@ pub(crate) fn lock_mutex<'a, T>(id: usize, m: &'a Mutex<T>) -> MutexGuard<'a, T>
 
 #[inline(always)]
 pub(crate) fn read_rw<'a, T>(id: usize, rw: &'a RwLock<T>) -> RwLockReadGuard<'a, T> {
-    if !on() {
+    if !on() || !card_meter_on() {
         return rw.read().unwrap_or_else(|e| e.into_inner());
     }
     note_lock_acq(id);
@@ -514,7 +528,7 @@ pub(crate) fn read_rw<'a, T>(id: usize, rw: &'a RwLock<T>) -> RwLockReadGuard<'a
 
 #[inline(always)]
 pub(crate) fn write_rw<'a, T>(id: usize, rw: &'a RwLock<T>) -> RwLockWriteGuard<'a, T> {
-    if !on() {
+    if !on() || !card_meter_on() {
         return rw.write().unwrap_or_else(|e| e.into_inner());
     }
     note_lock_acq(id);
@@ -535,7 +549,7 @@ pub(crate) fn write_rw<'a, T>(id: usize, rw: &'a RwLock<T>) -> RwLockWriteGuard<
 /// cleanly wrapped via `lock_mutex`.
 #[inline(always)]
 pub(crate) fn note_lock_contended(id: usize, wait_us: u64) {
-    if !on() {
+    if !on() || !card_meter_on() {
         return;
     }
     note_lock_acq(id);
@@ -1346,7 +1360,7 @@ pub(crate) fn gpu_stamp_frame_begin(
     queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
     list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
 ) {
-    if !on() || GPU_TIMER_FAILED.load(Relaxed) || FRAME_GPU_BEGAN.load(Relaxed) {
+    if !on() || !card_meter_on() || GPU_TIMER_FAILED.load(Relaxed) || FRAME_GPU_BEGAN.load(Relaxed) {
         return;
     }
     if FRAME_GPU_BEGAN.swap(true, Relaxed) {
@@ -1386,7 +1400,7 @@ pub(crate) fn gpu_stamp_present(
     queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
     list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
 ) -> Option<usize> {
-    if !on() || GPU_TIMER_FAILED.load(Relaxed) {
+    if !on() || !card_meter_on() || GPU_TIMER_FAILED.load(Relaxed) {
         return None;
     }
     let mut g = GPU_TIMER.lock().unwrap_or_else(|e| e.into_inner());

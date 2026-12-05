@@ -5357,6 +5357,16 @@ impl Host {
         } else {
             bury(FINISHED.load(Ordering::Acquire));
         }
+
+        // Clear free dynamic slots' kept references so their COM refcounts drop.
+        // Only for force_settle (no submissions in flight after settle).
+        if force_settle {
+            crate::descriptor::for_each_view_heap(|h| h.clear_free_dynamic_slots());
+            // Flush TLS retire queue and bury the newly-retired resources.
+            flush_retired_tls();
+            bury_raw(u64::MAX);
+        }
+
         let mem = self.video_memory();
         crate::pool::room(mem, true);
         crate::shadow::let_go_idle();

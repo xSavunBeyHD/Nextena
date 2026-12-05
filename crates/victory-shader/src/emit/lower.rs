@@ -21,6 +21,15 @@ pub fn hdr_clamp() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_some_and(|v| v == "1"))
 }
 
+/// Whether pixel float render target outputs (SV_Target0..7) are sanitized
+/// from Inf/NaN to 0.0 (`VICTORY_SANITIZE_NAN=1`; off by default so the
+/// shader cache keeps its key). Catches IEEE-754 Inf/NaN (exponent all 1s)
+/// and replaces with 0.0. Does NOT clamp finite values.
+pub fn sanitize_nan_inf() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SANITIZE_NAN").is_some_and(|v| v == "1"))
+}
+
 const HDR_MAX: f32 = 65024.0;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
@@ -4622,6 +4631,23 @@ impl<'a> Lower<'a> {
         let hi = self.binary(36, lo, max); // FMin
         let nan = self.is_nan_f32(f);
         self.s.m.select(c, nan, max, hi)
+    }
+
+    /// Sanitizes a float32 from Inf/NaN to 0.0 (`VICTORY_SANITIZE_NAN=1`).
+    /// Only triggers when exponent bits are all 1s (0x7F80_0000 mask).
+    /// Does NOT touch finite values, denormals, or zero.
+    fn sanitize_nan_inf_f32(&mut self, f: V) -> V {
+        if !sanitize_nan_inf() {
+            return f;
+        }
+        let c = self.cur;
+        let bits = self.as_int(f);
+        // Inf/NaN: exponent == 0xFF (0x7F80_0000 mask)
+        let inf_nan_mask = self.s.m.i32(0x7F80_0000);
+        let exp = self.s.m.bin(c, Bin::And, bits, inf_nan_mask);
+        let is_inf_nan = self.s.m.cmp(c, pred::EQ, exp, inf_nan_mask);
+        let zero = self.s.m.f32(0u32);
+        self.s.m.select(c, is_inf_nan, zero, f)
     }
 
     /// The median of three. With a NaN among them the hardware gives the
@@ -13325,19 +13351,21 @@ impl<'a> Lower<'a> {
                 el.usage |= 1 << col;
                 (el.comp, el.kind)
             };
-            // A pixel program's render target colour (kind 16).
-            let colour = !mesh && self.s.pixel && el_kind == 16;
+            // A pixel program's render target (kind 16 = SV_Target0..7).
+            let is_rt = !mesh && self.s.pixel && el_kind == 16;
             let (suffix, x) = match el_comp {
                 9 if half.is_some() => {
                     let f = self.as_float(x);
-                    (".f32", if colour { self.clamp_hdr(f) } else { f })
+                    let f = if is_rt { self.sanitize_nan_inf_f32(f) } else { f };
+                    (".f32", if is_rt { self.clamp_hdr(f) } else { f })
                 }
                 9 => {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
-                    (".f32", if colour { self.clamp_hdr(f) } else { f })
+                    let f = if is_rt { self.sanitize_nan_inf_f32(f) } else { f };
+                    (".f32", if is_rt { self.clamp_hdr(f) } else { f })
                 }
                 _ => (".i32", x),
             };

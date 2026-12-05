@@ -955,6 +955,23 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// Iterates all view heaps (non-sampler) and calls `f` for each host heap.
+/// Used during emergency reclaim to clear free dynamic slots.
+#[cfg(windows)]
+pub(crate) fn for_each_view_heap(mut f: impl FnMut(&host::HostHeap)) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for (_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live while SHADER_HEAPS is locked.
+        let heap = unsafe { &*(*at as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        if let Some(Some(host)) = heap.host.get() {
+            f(host);
+        }
+    }
+}
+
 /// Makes dynamic slot `index` of the host heap behind the title heap at
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.
@@ -1514,7 +1531,7 @@ pub(crate) fn inline_constant(words: [u32; 3]) -> Option<(u64, u32)> {
 }
 
 /// Lock-free check whether record words `(i, generation)` still name a live view.
-#[inline]
+#[inline(always)]
 pub(crate) fn is_record_live(i: u32, generation: u32) -> bool {
     match generation >> KIND_SHIFT {
         0 => entry_gen_load(i) == generation,

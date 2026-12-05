@@ -3261,7 +3261,7 @@ impl HostHeap {
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned).
+    /// returned). Also releases the `kept` resource reference for each freed slot.
     ///
     /// [`dynamic`]: HostHeap::dynamic
     #[allow(dead_code)]
@@ -3270,34 +3270,83 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if (at as usize) < end {
-            let given = guard.1.clear_range(at as usize, end);
+        let end = (at + n).min(self.dynamic);
+        if at < end {
+            let given = guard.1.clear_range(at as usize, end as usize);
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            for slot in at..end {
+                self.keep(self.count + slot, None);
+            }
         }
     }
 
     /// Gives back a batch of `(first, n)` dynamic slot ranges under a single
-    /// `self.next` lock acquisition.
+    /// `self.next` lock acquisition. Also releases the `kept` resource reference
+    /// for each freed slot.
     pub(crate) fn release_batch(&self, ranges: &[(u32, u32)]) {
         if ranges.is_empty() {
             return;
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let mut given_total = 0u32;
+        let mut freed_slots: Vec<u32> = Vec::new();
         for &(first, n) in ranges {
             let Some(at) = first.checked_sub(self.count) else {
                 continue;
             };
-            let end = (at + n).min(self.dynamic) as usize;
-            if (at as usize) < end {
-                given_total = given_total.saturating_add(guard.1.clear_range(at as usize, end));
+            let end = (at + n).min(self.dynamic);
+            if at < end {
+                given_total = given_total.saturating_add(guard.1.clear_range(at as usize, end as usize));
+                for slot in at..end {
+                    freed_slots.push(self.count + slot);
+                }
             }
         }
         if given_total > 0 {
             self.free.fetch_add(given_total, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(guard);
+        for slot in freed_slots {
+            self.keep(slot, None);
+        }
+    }
+
+    /// Clears the `kept` resource reference for all **free** dynamic slots.
+    /// Only called during `force_settle` emergency reclaim when no submissions
+    /// are in flight (guaranteed by `settle()`), so no active command list
+    /// references these slots. Gated by `VICTORY_EMERGENCY_CLEAR_DYNAMIC_SLOTS=1`.
+    pub(crate) fn clear_free_dynamic_slots(&self) {
+        if self.sampler || self.dynamic == 0 {
+            return;
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_EMERGENCY_CLEAR_DYNAMIC_SLOTS").is_some_and(|v| v != "0")) {
+            return;
+        }
+        // Copy the taken bitset to avoid holding the lock while calling keep()
+        let taken_words = {
+            let guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            guard.1.words.clone()
+        };
+        // Iterate over all dynamic slots, find free ones (bit = 0 in taken)
+        for (word_idx, word) in taken_words.iter().enumerate() {
+            if *word == u64::MAX {
+                continue; // all taken in this word
+            }
+            let free_mask = !word;
+            let mut mask = free_mask;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                let slot = word_idx * 64 + bit;
+                if slot >= self.dynamic as usize {
+                    break;
+                }
+                let index = self.count + slot as u32;
+                self.keep(index, None);
+                mask &= mask - 1; // clear lowest set bit
+            }
         }
     }
 
@@ -4046,9 +4095,19 @@ impl HostHeap {
     /// its host descriptor is already mirrored to `expected_key`, and the
     /// underlying view entry is still live. Allows `heap_buffer_pass` to skip
     /// `mirror()` and `buffer_copy()` on unchanged slots.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn quick_record_matches(&self, index: u32, handle: u64, expected_key: u64) -> bool {
         if expected_key == 0 || !quick_mirror() {
+            return false;
+        }
+        self.quick_record_matches_unchecked(index, handle, expected_key)
+    }
+
+    /// Same as `quick_record_matches` but assumes `quick_mirror()` is already known to be true.
+    /// Used in hot paths where the flag is hoisted out of the loop.
+    #[inline(always)]
+    pub(crate) fn quick_record_matches_unchecked(&self, index: u32, handle: u64, expected_key: u64) -> bool {
+        if expected_key == 0 {
             return false;
         }
         // SAFETY: `handle` is a descriptor slot in title memory.
@@ -4067,7 +4126,7 @@ impl HostHeap {
 
     /// Lock-free check that host slot `index` already holds the view described
     /// by title record `words` (single atomic load).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn is_quick_made(&self, index: u32, words: [u32; 3]) -> bool {
         if index >= self.count || words[0] != VIEW_TAG || !quick_mirror() {
             return false;
@@ -5638,7 +5697,7 @@ pub(crate) fn pop_causes() -> [u64; 4] {
 
 /// Whether a slot already made from its record is told so without the lock
 /// (`VICTORY_QUICK_MIRROR=0`: with it, as before).
-fn quick_mirror() -> bool {
+pub(crate) fn quick_mirror() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_MIRROR").is_none_or(|v| v != "0"))
 }
