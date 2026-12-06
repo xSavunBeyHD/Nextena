@@ -19,7 +19,7 @@ Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-$script:LauncherVersion = "v1.1.0"
+$script:LauncherVersion = "v1.2.0"
 $script:RepoSlug        = "xSavunBeyHD/Nextena"
 $script:AppDir          = $AppDir.TrimEnd('\')
 $script:InstallDir      = if (Test-Path (Join-Path $script:AppDir "victory.exe")) { $script:AppDir } else { "C:\Nextena" }
@@ -66,7 +66,7 @@ $script:Strings = @{
         BtnBrowse       = "Seç..."
         GameDirValid    = "Doğrulandı: Çalıştırılabilir dosya ve MicrosoftGame.config bulundu."
         GameDirInvalid  = "Klasör seçilmedi veya oyun dosyaları doğrulanamadı."
-        ProfilesTitle   = "Performans Profili (v1.1.0 Doğrulanmış)"
+        ProfilesTitle   = "Performans Profili (v1.2.0 Doğrulanmış)"
         ProfSafeTitle   = "8 GB Güvenli"
         ProfSafeDesc    = "RX 6600 / 8 GB VRAM için önerilen. Sıfır OOM, L0 doku parkı, tüm v1.0.1 düzeltmeleri."
         ProfBalTitle    = "Dengeli / Kalite"
@@ -93,6 +93,7 @@ $script:Strings = @{
         LblSkipIntro    = "Açılış Videolarını Atla"
         LblOverlay      = "Performans Göstergesi"
         LblPadPrio      = "Kontrolcü Önceliği (F310/XInput)"
+        LblEvenPacing   = "Eşit Kare Zamanlaması (FG Judder Azalt)"
         LblDeadzone     = "Sol Tetik (LT) Ölü Bölgesi"
         BtnSaveSettings = "Ayarları Kaydet"
         SavedToast      = "Ayarlar victory.ini dosyasına yedeklenerek kaydedildi."
@@ -109,6 +110,10 @@ $script:Strings = @{
         ToolRestoreIni  = "victory.ini Yedeğinden Geri Dön"
         ToolPagefile    = "Sanal Bellek (Pagefile) Yardımcısı"
         ToolVcDownload  = "VC++ 2015-2022 x64 İndir"
+        ToolDefAdd      = "Defender Cache İstisnası Ekle (Yönetici)"
+        ToolDefRemove   = "Defender Cache İstisnasını Kaldır"
+        DefAddedToast   = "Windows Defender cache istisnası uygulandı: {0}"
+        DefRemovedToast = "Windows Defender cache istisnası kaldırıldı: {0}"
         AdvTitle        = "Gelişmiş Ortam Değişkenleri (VICTORY_*)"
         AdvSearchHint   = "Değişken ara (örn. PIPELINE, AMBIENT, PORT)..."
         AdvApply        = "Değişiklikleri Uygula"
@@ -156,7 +161,7 @@ $script:Strings = @{
         BtnBrowse       = "Browse..."
         GameDirValid    = "Verified: Executable and MicrosoftGame.config detected."
         GameDirInvalid  = "No folder selected or game files not verified."
-        ProfilesTitle   = "Performance Profile (v1.1.0 Verified)"
+        ProfilesTitle   = "Performance Profile (v1.2.0 Verified)"
         ProfSafeTitle   = "8 GB Safe"
         ProfSafeDesc    = "Recommended for RX 6600 / 8 GB VRAM. Zero OOM, L0 texture park, all v1.0.1 fixes."
         ProfBalTitle    = "Balanced / Quality"
@@ -183,6 +188,7 @@ $script:Strings = @{
         LblSkipIntro    = "Skip Intro Videos"
         LblOverlay      = "Performance Overlay"
         LblPadPrio      = "Controller Priority (F310/XInput)"
+        LblEvenPacing   = "Even Frame Pacing (Smooth FG Cadence)"
         LblDeadzone     = "Left Trigger (LT) Deadzone"
         BtnSaveSettings = "Save Settings"
         SavedToast      = "Settings saved to victory.ini (with timestamped backup)."
@@ -199,6 +205,10 @@ $script:Strings = @{
         ToolRestoreIni  = "Restore victory.ini Backup"
         ToolPagefile    = "Page File Helper"
         ToolVcDownload  = "Download VC++ 2015-2022 x64"
+        ToolDefAdd      = "Add Defender Cache Exclusion (Admin)"
+        ToolDefRemove   = "Remove Defender Cache Exclusion"
+        DefAddedToast   = "Windows Defender cache exclusion added: {0}"
+        DefRemovedToast = "Windows Defender cache exclusion removed: {0}"
         AdvTitle        = "Advanced Environment Variables (VICTORY_*)"
         AdvSearchHint   = "Search variables (e.g. PIPELINE, AMBIENT, PORT)..."
         AdvApply        = "Apply Changes"
@@ -225,11 +235,11 @@ function T([string]$Key) {
 
 # ------------------------------------------------------------------ Base Runtime Environment
 $script:BaseEnv = [ordered]@{
-    VICTORY_FSR_PC = "1"; VICTORY_AMBIENT = "0.55"; VICTORY_AMBIENT_AIR = "0.75"; VICTORY_AMBIENT_FLOOR = "0.14"; VICTORY_AMBIENT_SETTLE = "400,0"; VICTORY_AMBIENT_REFLECT = "1"
+    VICTORY_FSR_PC = "1"; VICTORY_AMBIENT = "0.65"; VICTORY_AMBIENT_AIR = "0.75"; VICTORY_AMBIENT_FLOOR = "0.22"; VICTORY_AMBIENT_SETTLE = "400,0"; VICTORY_AMBIENT_REFLECT = "1"
     VICTORY_SCALAR_SPLITS = "0"; VICTORY_FRAMEGEN_AHEAD = "1"; VICTORY_FRAMEGEN_HUDLESS = "1"
     VICTORY_COMPUTE_WAIT_MS = "5000"; VICTORY_COMPUTE_LATE_WAIT_MS = "400"
     VICTORY_HELPER_PRIORITY = "1"; VICTORY_SUBMIT_FRAMES = "2"; VICTORY_CARD_STEPS = "2"; VICTORY_PLACED_ORDER = "1"; VICTORY_FETCH_CHECK = "1"
-    VICTORY_TEXTURE_NO_WAIT = "0"; VICTORY_TEXTURE_LOOK_MS = "120"; VICTORY_EARLY_TEXTURES_MS = "45"; VICTORY_TEXTURE_STAGE_MS = "500"; VICTORY_RELAY = "2"; VICTORY_WIDE_BACK = "1"; VICTORY_WIDE_SPIN = "100"
+    VICTORY_TEXTURE_NO_WAIT = "1"; VICTORY_TEXTURE_LOOK_MS = "120"; VICTORY_EARLY_TEXTURES_MS = "45"; VICTORY_TEXTURE_STAGE_MS = "500"; VICTORY_RELAY = "2"; VICTORY_WIDE_BACK = "1"; VICTORY_WIDE_SPIN = "100"
     VICTORY_CARD_REHASH_RUNS = "1"; VICTORY_JOIN_COPIES = "1"; VICTORY_JOIN_BARRIERS = "1"; VICTORY_UP_QUEUE = "1"; VICTORY_INDIRECT_WINDOW = "0"
     VICTORY_RELAY_COPY = "1"; VICTORY_INDIRECT_BATCH = "1"; VICTORY_MAP_THREADS = "1"; VICTORY_CARD_AWAKE = "1"; VICTORY_SHOW_AFTER = "1"
     VICTORY_KEEP_SHOWN = "2"; VICTORY_TEXTURE_AWAY_MS = "8000"; VICTORY_THIN = "1"; VICTORY_THIN_THREADS = "8"; VICTORY_LAND_THREADS = "4"
@@ -256,6 +266,10 @@ $script:AdvancedCatalog = @(
     @{ Key="VICTORY_VRS"; Type="text"; Default="0"; Desc="Tier 1 Variable Rate Shading on 3D geometry (0=off, 1=2x1, 2=2x2)" }
     @{ Key="VICTORY_PIPELINE_WAIT_MS"; Type="text"; Default="8"; Desc="Per-frame graphics PSO wait budget in ms (v1.0.1)" }
     @{ Key="VICTORY_PIPELINE_WARMUP_FRAMES"; Type="text"; Default="300"; Desc="Initial frames keeping 500 ms PSO warmup floor (v1.0.1)" }
+    @{ Key="VICTORY_PIPELINE_RETRY_WAIT_MS"; Type="text"; Default="250"; Desc="Extra wait ms for a graphics PSO already skipped once (BRDF/LUT protection)" }
+    @{ Key="VICTORY_LIBRARY_PER_DRIVER"; Type="bool"; Default="1"; Desc="Key host pipeline library by GPU PCI ID and driver version" }
+    @{ Key="VICTORY_EVEN_PACING"; Type="bool"; Default="0"; Desc="Re-anchor pacing clock after late frames to reduce FSR 3 FG judder" }
+    @{ Key="VICTORY_FAST_TEX_STREAM"; Type="bool"; Default="1"; Desc="3x reduced-mip upgrades, 2x due texture pump, and LIFO nearest-mip priority" }
     @{ Key="VICTORY_EMERGENCY_CLEAR_DYNAMIC_SLOTS"; Type="bool"; Default="1"; Desc="Immediately release unused dynamic descriptor slot COM refs" }
     @{ Key="VICTORY_POOL_SMALL"; Type="bool"; Default="1"; Desc="Use 4 KiB small resource placement pool alignment" }
     @{ Key="VICTORY_CARD_METER"; Type="bool"; Default="0"; Desc="Disable profiling span/atomic overhead when 0" }
@@ -409,6 +423,8 @@ function Apply-ProfileToMaps([string]$ProfileName, $IniMap, $ExtraMap, $Hw) {
     $ExtraMap["VICTORY_CARD_METER"] = "0"
     $ExtraMap["VICTORY_PIPELINE_WAIT_MS"] = "8"
     $ExtraMap["VICTORY_PIPELINE_WARMUP_FRAMES"] = "300"
+    $ExtraMap["VICTORY_PIPELINE_RETRY_WAIT_MS"] = "250"
+    $ExtraMap["VICTORY_LIBRARY_PER_DRIVER"] = "1"
     $ExtraMap["VICTORY_PORT_PLACE_RETRY"] = "1"
     $ExtraMap["VICTORY_ALLOCATOR_POOL"] = "1"
     $ExtraMap["VICTORY_ALLOCATOR_APPENDS"] = "32"
@@ -426,10 +442,11 @@ function Apply-ProfileToMaps([string]$ProfileName, $IniMap, $ExtraMap, $Hw) {
     $ExtraMap["VICTORY_CARD_WINDOWS_MB"] = "128"
     $ExtraMap["VICTORY_CARD_ROOM_FOR_TARGETS_MB"] = "1024"
     $ExtraMap["VICTORY_CARD_WINDOW_IDLE_MS"] = "25000"
-    $ExtraMap["VICTORY_AMBIENT"] = "0.55"
+    $ExtraMap["VICTORY_AMBIENT"] = "0.65"
     $ExtraMap["VICTORY_AMBIENT_AIR"] = "0.75"
-    $ExtraMap["VICTORY_AMBIENT_FLOOR"] = "0.14"
+    $ExtraMap["VICTORY_AMBIENT_FLOOR"] = "0.22"
     $ExtraMap["VICTORY_AMBIENT_SETTLE"] = "400,0"
+    $ExtraMap["VICTORY_VRS"] = "0"
     $ExtraMap["VICTORY_PAD_PRIORITY"] = "0"
     if (-not $ExtraMap.Contains("VICTORY_LT_DEADZONE")) { $ExtraMap["VICTORY_LT_DEADZONE"] = "115" }
 
@@ -477,10 +494,11 @@ function Apply-ProfileToMaps([string]$ProfileName, $IniMap, $ExtraMap, $Hw) {
     switch ($ProfileName) {
         "safe8gb" {
             $IniMap["UpscaleQuality"] = "Performance"
-            $ExtraMap["VICTORY_TEXTURE_MAX"] = "512"
+            $ExtraMap["VICTORY_TEXTURE_MAX"] = "1024"
+            $ExtraMap["VICTORY_FAST_TEX_STREAM"] = "1"
             $ExtraMap["VICTORY_TEX_PARK_MAX_MB"] = "1024"
             $ExtraMap["VICTORY_TEXTURE_AWAY_MS"] = "8000"
-            $ExtraMap["VICTORY_TEXTURE_NO_WAIT"] = "0"
+            $ExtraMap["VICTORY_TEXTURE_NO_WAIT"] = "1"
         }
         "balanced" {
             $IniMap["UpscaleQuality"] = "Balanced"
@@ -1360,6 +1378,7 @@ $xaml = @"
                                             <CheckBox x:Name="ChkSkipIntro" Content="Skip Intro" Margin="0,4"/>
                                             <CheckBox x:Name="ChkOverlay" Content="Performance Overlay" Margin="0,4"/>
                                             <CheckBox x:Name="ChkPadPrio" Content="Controller Priority" Margin="0,4"/>
+                                            <CheckBox x:Name="ChkEvenPacing" Content="Even Frame Pacing" Margin="0,4"/>
                                         </UniformGrid>
                                         <StackPanel>
                                             <DockPanel Margin="0,0,0,4">
@@ -1422,8 +1441,10 @@ $xaml = @"
                                             <Button x:Name="BtnToolClearCache" Style="{StaticResource GlassBtn}" Content="Clear Cache" Height="42" Margin="0,0,0,10"/>
                                             <Button x:Name="BtnToolZipLogs" Style="{StaticResource GlassBtn}" Content="ZIP Logs" Height="42" Margin="0,0,10,10"/>
                                             <Button x:Name="BtnToolRestoreIni" Style="{StaticResource GlassBtn}" Content="Restore Backup" Height="42" Margin="0,0,0,10"/>
-                                            <Button x:Name="BtnToolPagefile" Style="{StaticResource GlassBtn}" Content="Pagefile Helper" Height="42" Margin="0,0,10,0"/>
-                                            <Button x:Name="BtnToolVc" Style="{StaticResource GlassBtn}" Content="Download VC++" Height="42"/>
+                                            <Button x:Name="BtnToolPagefile" Style="{StaticResource GlassBtn}" Content="Pagefile Helper" Height="42" Margin="0,0,10,10"/>
+                                            <Button x:Name="BtnToolVc" Style="{StaticResource GlassBtn}" Content="Download VC++" Height="42" Margin="0,0,0,10"/>
+                                            <Button x:Name="BtnToolDefAdd" Style="{StaticResource GlassBtn}" Content="Add Defender Exclusion" Height="42" Margin="0,0,10,0"/>
+                                            <Button x:Name="BtnToolDefRemove" Style="{StaticResource GlassBtn}" Content="Remove Defender Exclusion" Height="42"/>
                                         </UniformGrid>
                                     </StackPanel>
                                 </Border>
@@ -1671,6 +1692,7 @@ function Refresh-UiText {
     (Get-Ctrl "ChkSkipIntro").Content    = T "LblSkipIntro"
     (Get-Ctrl "ChkOverlay").Content      = T "LblOverlay"
     (Get-Ctrl "ChkPadPrio").Content      = T "LblPadPrio"
+    (Get-Ctrl "ChkEvenPacing").Content   = T "LblEvenPacing"
     (Get-Ctrl "LblDeadzone").Text        = T "LblDeadzone"
     (Get-Ctrl "BtnSaveDisplay").Content  = T "BtnSaveSettings"
     (Get-Ctrl "LblLastRunTitle").Text    = T "LastRunTitle"
@@ -1686,6 +1708,8 @@ function Refresh-UiText {
     (Get-Ctrl "BtnToolRestoreIni").Content = T "ToolRestoreIni"
     (Get-Ctrl "BtnToolPagefile").Content = T "ToolPagefile"
     (Get-Ctrl "BtnToolVc").Content       = T "ToolVcDownload"
+    (Get-Ctrl "BtnToolDefAdd").Content   = T "ToolDefAdd"
+    (Get-Ctrl "BtnToolDefRemove").Content = T "ToolDefRemove"
     (Get-Ctrl "LblAdvTitle").Text        = T "AdvTitle"
     (Get-Ctrl "BtnAdvApply").Content     = T "AdvApply"
     (Get-Ctrl "BtnBannerUpdate").Content = T "BtnUpdateNow"
@@ -1759,6 +1783,7 @@ function Load-ControlsFromIni {
     (Get-Ctrl "ChkSkipIntro").IsChecked = (-not $script:Ini.Contains("SkipIntro") -or $script:Ini["SkipIntro"] -ieq "On")
     (Get-Ctrl "ChkOverlay").IsChecked   = (-not $script:Ini.Contains("Overlay") -or $script:Ini["Overlay"] -ieq "On")
     (Get-Ctrl "ChkPadPrio").IsChecked   = ($script:Extra.Contains("VICTORY_PAD_PRIORITY") -and $script:Extra["VICTORY_PAD_PRIORITY"] -eq "1")
+    (Get-Ctrl "ChkEvenPacing").IsChecked = ($script:Extra.Contains("VICTORY_EVEN_PACING") -and $script:Extra["VICTORY_EVEN_PACING"] -eq "1")
 
     $dz = if ($script:Extra.Contains("VICTORY_LT_DEADZONE")) { [double]$script:Extra["VICTORY_LT_DEADZONE"] } else { 115 }
     (Get-Ctrl "SldDeadzone").Value = $dz
@@ -2030,10 +2055,11 @@ function Launch-Nextena([switch]$WarmOnly) {
     $script:Ini["SkipIntro"]      = if ((Get-Ctrl "ChkSkipIntro").IsChecked) { "On" } else { "Off" }
     $script:Ini["Overlay"]        = if ((Get-Ctrl "ChkOverlay").IsChecked) { "On" } else { "Off" }
     $script:Extra["VICTORY_PAD_PRIORITY"] = if ((Get-Ctrl "ChkPadPrio").IsChecked) { "1" } else { "0" }
+    $script:Extra["VICTORY_EVEN_PACING"]  = if ((Get-Ctrl "ChkEvenPacing").IsChecked) { "1" } else { "0" }
     $script:Extra["VICTORY_LT_DEADZONE"]  = "$([int](Get-Ctrl 'SldDeadzone').Value)"
     if ((Get-Ctrl "CmbNightLight").SelectedIndex -eq 0) {
-        $script:Extra["VICTORY_AMBIENT"] = "0.55"; $script:Extra["VICTORY_AMBIENT_AIR"] = "0.75"
-        $script:Extra["VICTORY_AMBIENT_FLOOR"] = "0.14"; $script:Extra["VICTORY_AMBIENT_SETTLE"] = "400,0"
+        $script:Extra["VICTORY_AMBIENT"] = "0.65"; $script:Extra["VICTORY_AMBIENT_AIR"] = "0.75"
+        $script:Extra["VICTORY_AMBIENT_FLOOR"] = "0.22"; $script:Extra["VICTORY_AMBIENT_SETTLE"] = "400,0"
     } else {
         $script:Extra["VICTORY_AMBIENT"] = "0.85"; $script:Extra["VICTORY_AMBIENT_AIR"] = "1.5"
         $script:Extra["VICTORY_AMBIENT_FLOOR"] = "0.32"; $script:Extra["VICTORY_AMBIENT_SETTLE"] = "250,3"
@@ -2082,6 +2108,23 @@ function Launch-Nextena([switch]$WarmOnly) {
 })
 (Get-Ctrl "BtnToolVc").Add_Click({
     Start-Process "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+})
+(Get-Ctrl "BtnToolDefAdd").Add_Click({
+    $cacheDir = if ($script:Extra.Contains("VICTORY_CACHE_DIR") -and -not [string]::IsNullOrWhiteSpace($script:Extra["VICTORY_CACHE_DIR"])) { $script:Extra["VICTORY_CACHE_DIR"] } else { Join-Path $script:InstallDir "cache" }
+    if (-not (Test-Path $cacheDir)) { New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null }
+    $esc = $cacheDir.Replace("'", "''")
+    try {
+        Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"Add-MpPreference -ExclusionPath '$esc'`""
+        (Get-Ctrl "TxtFooterStatus").Text = [string]::Format((T "DefAddedToast"), $cacheDir)
+    } catch {}
+})
+(Get-Ctrl "BtnToolDefRemove").Add_Click({
+    $cacheDir = if ($script:Extra.Contains("VICTORY_CACHE_DIR") -and -not [string]::IsNullOrWhiteSpace($script:Extra["VICTORY_CACHE_DIR"])) { $script:Extra["VICTORY_CACHE_DIR"] } else { Join-Path $script:InstallDir "cache" }
+    $esc = $cacheDir.Replace("'", "''")
+    try {
+        Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"Remove-MpPreference -ExclusionPath '$esc'`""
+        (Get-Ctrl "TxtFooterStatus").Text = [string]::Format((T "DefRemovedToast"), $cacheDir)
+    } catch {}
 })
 
 (Get-Ctrl "TxtAdvSearch").Add_TextChanged({ Build-AdvancedList $this.Text })

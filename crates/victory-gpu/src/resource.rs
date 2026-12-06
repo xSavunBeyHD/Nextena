@@ -1552,16 +1552,32 @@ static REDUCED_UPGRADES: std::sync::Mutex<std::collections::VecDeque<u64>> =
 #[cfg(any(windows, test))]
 const MAX_REDUCED_UPGRADES: usize = 4096;
 
+/// Whether fast texture streaming is enabled (`VICTORY_FAST_TEX_STREAM=1`; off
+/// by default): raises per-pass reduced-mip upgrade and due-slot pump limits
+/// while VRAM has room, and prioritizes newest/nearest mip upgrades (LIFO).
+#[cfg(any(windows, test))]
+pub(crate) fn fast_tex_stream() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAST_TEX_STREAM").is_some_and(|v| v == "1"))
+}
+
 #[cfg(any(windows, test))]
 pub(crate) fn note_reduced_upgrade(address: u64) {
     if address == 0 {
         return;
     }
     let mut q = REDUCED_UPGRADES.lock().unwrap_or_else(|e| e.into_inner());
-    if q.len() >= MAX_REDUCED_UPGRADES {
-        q.pop_front();
+    if fast_tex_stream() {
+        if q.len() >= MAX_REDUCED_UPGRADES {
+            q.pop_back();
+        }
+        q.push_front(address);
+    } else {
+        if q.len() >= MAX_REDUCED_UPGRADES {
+            q.pop_front();
+        }
+        q.push_back(address);
     }
-    q.push_back(address);
 }
 
 #[cfg(any(windows, test))]

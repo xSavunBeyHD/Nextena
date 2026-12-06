@@ -100,12 +100,47 @@ fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL
     Ok(sm.HighestShaderModel)
 }
 
+fn supports_mesh_shaders(device: &ID3D12Device) -> bool {
+    let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    // SAFETY: plain feature support query.
+    unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut o7).cast(),
+                size_of_val(&o7) as u32,
+            )
+            .is_ok()
+            && o7.MeshShaderTier.0 >= D3D12_MESH_SHADER_TIER_1.0
+    }
+}
+
+fn supports_enhanced_barriers(device: &ID3D12Device) -> bool {
+    let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    // SAFETY: plain feature support query.
+    unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o12).cast(),
+                size_of_val(&o12) as u32,
+            )
+            .is_ok()
+            && o12.EnhancedBarriersSupported.as_bool()
+    }
+}
+
 /// Create the device used by the runtime and offline pipeline checks.
-/// An explicit DXGI index or name in `VICTORY_D3D12_ADAPTER` takes priority.
-/// Otherwise prefer a high-performance SM 6.6 adapter, then try DXGI's
-/// default if there is no suitable enumerated adapter.
+/// An explicit DXGI index or name in `VICTORY_D3D12_ADAPTER` (or `VICTORY_ADAPTER`)
+/// takes priority. Otherwise prefer a high-performance SM 6.6 adapter that also
+/// supports hardware Mesh Shaders and Enhanced Barriers (skipping iGPUs on hybrid
+/// laptops), falling back to SM 6.6 + Mesh Shaders, then SM 6.6, then DXGI default.
 pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
-    let requested = std::env::var("VICTORY_D3D12_ADAPTER").unwrap_or_default();
+    let requested = std::env::var("VICTORY_D3D12_ADAPTER")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("VICTORY_ADAPTER").ok())
+        .unwrap_or_default();
     let requested = requested.trim();
     // SAFETY: plain adapter queries and device creation.
     unsafe {
@@ -136,6 +171,8 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
             ));
         }
         if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
+            let mut fallback_mesh: Option<ID3D12Device> = None;
+            let mut fallback_sm66: Option<ID3D12Device> = None;
             for index in 0.. {
                 let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
                     index,
@@ -147,8 +184,20 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
                     && let Ok(device) = create(Some(&adapter))
                     && shader_model(&device).is_ok_and(|sm| sm.0 >= D3D_SHADER_MODEL_6_6.0)
                 {
-                    return Ok(device);
+                    let mesh = supports_mesh_shaders(&device);
+                    let barriers = supports_enhanced_barriers(&device);
+                    if mesh && barriers {
+                        return Ok(device);
+                    }
+                    if mesh && fallback_mesh.is_none() {
+                        fallback_mesh = Some(device);
+                    } else if fallback_sm66.is_none() {
+                        fallback_sm66 = Some(device);
+                    }
                 }
+            }
+            if let Some(device) = fallback_mesh.or(fallback_sm66) {
+                return Ok(device);
             }
         }
         create(None)

@@ -153,20 +153,86 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     )
 }
 
-/// Precision wait: sleeps coarse OS ticks until ~1.5 ms before the deadline,
-/// then spins the short tail so Windows timer granularity never adds +1..15 ms
-/// pacing jitter.
+/// Whether late frames re-anchor the pacing clock phase (`VICTORY_EVEN_PACING=1`;
+/// off by default) so the frame immediately following a late frame gets a full
+/// interval instead of being squeezed into the remaining fraction, smoothing
+/// FSR 3 Frame Generation cadence.
+fn even_pacing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EVEN_PACING").is_some_and(|v| v == "1"))
+}
+
+/// Event-driven precision wait using a thread-local Windows high-resolution
+/// waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) with a tiny 250 µs
+/// spin tail, avoiding coarse OS sleep jitter and unnecessary CPU spinning.
 #[inline]
 fn sleep_precise(dur: Duration) {
-    const SPIN_TAIL: Duration = Duration::from_micros(1_500);
-    let target = Instant::now() + dur;
-    if let Some(coarse) = dur.checked_sub(SPIN_TAIL)
-        && !coarse.is_zero()
+    #[cfg(windows)]
     {
-        std::thread::sleep(coarse);
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+            SetWaitableTimer, WaitForSingleObject,
+        };
+        const TIMER_ALL_ACCESS: u32 = 0x1F_0003;
+        struct HiResTimer(HANDLE);
+        impl Drop for HiResTimer {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: owned timer handle.
+                    unsafe { CloseHandle(self.0) };
+                }
+            }
+        }
+        thread_local! {
+            static TIMER: HiResTimer = {
+                // SAFETY: plain anonymous high-resolution waitable timer creation.
+                let h = unsafe {
+                    CreateWaitableTimerExW(
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        TIMER_ALL_ACCESS,
+                    )
+                };
+                HiResTimer(h)
+            };
+        }
+        const SPIN_TAIL: Duration = Duration::from_micros(250);
+        let target = Instant::now() + dur;
+        let waited_event = TIMER.with(|t| {
+            if t.0.is_null() {
+                return false;
+            }
+            if let Some(wait_dur) = dur.checked_sub(SPIN_TAIL)
+                && !wait_dur.is_zero()
+            {
+                // Relative time in negative 100-ns units.
+                let due = -((wait_dur.as_nanos() / 100).max(1) as i64);
+                // SAFETY: valid timer handle and stack due-time pointer.
+                if unsafe { SetWaitableTimer(t.0, &due, 0, None, std::ptr::null(), 0) } != 0 {
+                    unsafe { WaitForSingleObject(t.0, INFINITE) };
+                    return true;
+                }
+            }
+            true
+        });
+        if !waited_event {
+            const COARSE_TAIL: Duration = Duration::from_micros(1_500);
+            if let Some(coarse) = dur.checked_sub(COARSE_TAIL)
+                && !coarse.is_zero()
+            {
+                std::thread::sleep(coarse);
+            }
+        }
+        while Instant::now() < target {
+            std::hint::spin_loop();
+        }
+        return;
     }
-    while Instant::now() < target {
-        std::hint::spin_loop();
+    #[cfg(not(windows))]
+    {
+        std::thread::sleep(dur);
     }
 }
 
@@ -192,12 +258,20 @@ pub(crate) extern "system" fn wait(
     // time-out shorter than a tick) answer as before.
     // `VICTORY_LATE_WAITS=1` sleeps to the next tick, as before.
     static SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"))
+    let late_waits = *SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"));
+    if !late_waits
         && limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
         tick -= 1;
         wait = Duration::ZERO;
+        if even_pacing() && origin {
+            let mut c_guard = clock();
+            if let Some(c) = c_guard.as_mut() {
+                c.start = Instant::now();
+                c.first = tick;
+            }
+        }
     }
     let _called = crate::timeline::span("the title's frame wait");
     let hr = if wait > limit {

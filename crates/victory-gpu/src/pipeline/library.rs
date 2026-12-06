@@ -218,8 +218,9 @@ impl Blob {
     /// The library file in `dir`: a library a save left beside it
     /// ([`NEXT_FILE`]) takes its place first.
     fn of(dir: &std::path::Path) -> Blob {
-        let path = dir.join(LIBRARY_FILE);
-        let next = dir.join(NEXT_FILE);
+        let (lib_name, next_name) = library_file_names();
+        let path = dir.join(lib_name);
+        let next = dir.join(next_name);
         if next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
         }
@@ -448,6 +449,49 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
+
+/// Whether the host pipeline library file is keyed by adapter PCI ID and driver
+/// version (`VICTORY_LIBRARY_PER_DRIVER=1`; off by default so existing caches
+/// keep `host-pipelines.bin`).
+fn per_driver_library() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_PER_DRIVER").is_some_and(|v| v == "1"))
+}
+
+/// Returns `(library_filename, next_filename)` for the current adapter/driver
+/// when `VICTORY_LIBRARY_PER_DRIVER=1`, or the legacy fixed names otherwise.
+fn library_file_names() -> (&'static str, &'static str) {
+    if !per_driver_library() {
+        return (LIBRARY_FILE, NEXT_FILE);
+    }
+    static NAMES: OnceLock<(String, String)> = OnceLock::new();
+    let (lib, next) = NAMES.get_or_init(|| {
+        let tag = adapter_driver_tag();
+        if let Some(tag) = tag {
+            let lib = format!("host-pipelines-{tag}.bin");
+            let next = format!("host-pipelines-{tag}.next");
+            tracing::info!(file = %lib, "per-driver host pipeline library (VICTORY_LIBRARY_PER_DRIVER=1)");
+            (lib, next)
+        } else {
+            (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned())
+        }
+    });
+    (lib.as_str(), next.as_str())
+}
+
+fn adapter_driver_tag() -> Option<String> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4};
+    use windows::core::Interface;
+    let device = &crate::host::host()?.device;
+    // SAFETY: plain DXGI adapter + driver version query.
+    unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter = factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()).ok()?;
+        let desc = adapter.GetDesc1().ok()?;
+        let drv = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) as u64;
+        Some(format!("{:04x}-{:04x}-{:x}", desc.VendorId, desc.DeviceId, drv))
+    }
+}
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
@@ -730,7 +774,8 @@ pub(crate) fn save(now: bool) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    let (lib_name, _) = library_file_names();
+    let tmp = dir.join(lib_name).with_extension("tmp");
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
@@ -767,7 +812,8 @@ pub(crate) fn save(now: bool) {
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
+        let (_, next_name) = library_file_names();
+        let in_place = !dir.join(next_name).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
             REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
             REPLACED[0].fetch_add(1, Ordering::Relaxed);
@@ -837,7 +883,8 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    let (lib_name, next_name) = library_file_names();
+    std::fs::rename(tmp, dir.join(lib_name)).or_else(|_| std::fs::rename(tmp, dir.join(next_name)))
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over

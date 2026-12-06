@@ -3207,12 +3207,14 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        let fast_stream = crate::resource::fast_tex_stream();
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`), and reduced-mip textures are woken smoothly
-        // (up to 128 per pass) to upgrade back to full sharpness quickly.
+        // (up to 128 per pass, or 384 under `VICTORY_FAST_TEX_STREAM=1`) to
+        // upgrade back to full sharpness quickly.
         if room {
             host.texture_slots_room(frame);
-            host.texture_slots_upgrade_reduced(frame, 128);
+            host.texture_slots_upgrade_reduced(frame, if fast_stream { 384 } else { 128 });
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
@@ -3230,7 +3232,14 @@ impl State {
             host.texture_slots_waiting(frame);
         }
         let baking = crate::texture::BAKING.get();
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        let due_limit = if baking {
+            1 << 16
+        } else if fast_stream {
+            8192
+        } else {
+            4096
+        };
+        let (mut due, census) = host.texture_slots_due(frame, due_limit);
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {

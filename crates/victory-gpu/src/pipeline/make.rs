@@ -49,6 +49,10 @@ pub(crate) struct Pending {
     /// the character head blend-shape map (`61e54e90adccaf6a`) permanently lose
     /// their output for the session if dropped on first bind.
     compute: bool,
+    /// Set once a graphics pipeline is skipped because the per-frame wait
+    /// budget ran out; subsequent uses receive `VICTORY_PIPELINE_RETRY_WAIT_MS`
+    /// so one-shot BRDF/LUT/envmap pipelines are never permanently dropped.
+    dropped_once: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -91,6 +95,7 @@ impl Pending {
             key: digest.to_hex()[..32].to_owned(),
             key_bytes,
             used: AtomicBool::new(false),
+            dropped_once: AtomicBool::new(false),
         }
     }
 
@@ -438,6 +443,21 @@ fn warmup_frames() -> u64 {
     })
 }
 
+/// Extra wait floor given to a graphics pipeline that was already skipped once
+/// due to `VICTORY_PIPELINE_WAIT_MS` exhaustion (`VICTORY_PIPELINE_RETRY_WAIT_MS`,
+/// default 250 ms; 0 disables retry boost). Prevents one-shot BRDF/LUT passes
+/// from being dropped repeatedly across frames.
+fn retry_wait_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_PIPELINE_RETRY_WAIT_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(250);
+        Duration::from_millis(millis)
+    })
+}
+
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
 /// 10 s; 0: like the others). Below the title's 30 s watchdog.
 fn screen_budget() -> Duration {
@@ -594,11 +614,17 @@ fn wait(p: &Pending, frame: u64) {
         (1usize, screen_budget(), shared_budget())
     } else {
         let base = wait_budget();
-        let b = if !base.is_zero() && frame < warmup_frames() {
+        let mut b = if !base.is_zero() && frame < warmup_frames() {
             base.max(Duration::from_millis(500))
         } else {
             base
         };
+        if !base.is_zero() && p.dropped_once.load(Ordering::Relaxed) {
+            let retry = retry_wait_budget();
+            if !retry.is_zero() {
+                b = b.max(retry);
+            }
+        }
         (0usize, b, shared_budget())
     };
     if budget.is_zero() {
@@ -621,12 +647,16 @@ fn wait(p: &Pending, frame: u64) {
     };
     // Graphics pipeline (bucket 0) dropped because per-frame wait budget exhausted.
     if bucket == 0 && left.is_zero() {
+        p.dropped_once.store(true, Ordering::Relaxed);
         PSO_BUDGET_SKIPS.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let started = Instant::now();
     p.completion.wait(started, left, || p.made.get().is_some());
+    if bucket == 0 && p.made.get().is_none() {
+        p.dropped_once.store(true, Ordering::Relaxed);
+    }
     let waited = started.elapsed().min(left);
     waiting.end();
     if screen && waited > Duration::from_millis(500) {
@@ -827,12 +857,31 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
+        let asked = std::env::var("VICTORY_PIPELINE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
+        let mut workers = worker_count(
+            asked,
             std::thread::available_parallelism().map_or(2, |n| n.get()),
         );
+        // On <= 16 GB RAM hosts, cap automatic compiler workers at 4 to prevent
+        // cold-cache shader compilation OOM spikes unless explicitly overridden.
+        if asked.is_none() && workers > 4 {
+            use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            let mut m = MEMORYSTATUSEX {
+                dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: plain Windows memory status query.
+            if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.ullTotalPhys <= 17u64 << 30 {
+                workers = 4;
+                tracing::info!(
+                    workers,
+                    ram_gib = m.ullTotalPhys >> 30,
+                    "pipeline workers auto-capped at 4 for <=16 GB RAM host"
+                );
+            }
+        }
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         guard_start();
