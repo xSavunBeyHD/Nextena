@@ -285,14 +285,48 @@ fn widest(amd: bool) -> u32 {
 
 /// Whether `device` is an AMD card's.
 pub(crate) fn amd(device: &ID3D12Device) -> bool {
+    vendor_id(device) == 0x1002
+}
+
+/// Whether `device` is an NVIDIA card's.
+pub(crate) fn nvidia(device: &ID3D12Device) -> bool {
+    vendor_id(device) == 0x10DE
+}
+
+/// Returns the PCI vendor ID of the adapter backing `device`.
+fn vendor_id(device: &ID3D12Device) -> u32 {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002)
+            .map(|d| d.VendorId)
+            .unwrap_or(0)
     }
+}
+
+/// Cached vendor for the current process (set once at startup).
+static VENDOR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// Sets the cached vendor ID (called once from `Host::new`).
+pub(crate) fn set_vendor(vendor: u32) {
+    let _ = VENDOR.set(vendor);
+}
+
+/// Returns the cached vendor ID, or 0 if not set.
+pub(crate) fn vendor() -> u32 {
+    VENDOR.get().copied().unwrap_or(0)
+}
+
+/// Whether the current host GPU is AMD (0x1002).
+pub(crate) fn is_amd() -> bool {
+    vendor() == 0x1002
+}
+
+/// Whether the current host GPU is NVIDIA (0x10DE).
+pub(crate) fn is_nvidia() -> bool {
+    vendor() == 0x10DE
 }
 
 /// Whether a record that does not fit in what is left of its list's budget

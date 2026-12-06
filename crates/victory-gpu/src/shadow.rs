@@ -575,6 +575,16 @@ fn card_buffer_cap_for_size(size: u64, most: u64) -> u64 {
     }
 }
 
+/// Whether `Shadow` retries in-place buffer/window placement (up to 4 attempts)
+/// when an unrelated concurrent `remap_epoch()` bump races with `place_for`
+/// (`VICTORY_PORT_PLACE_RETRY=1`; off by default). Prevents large 32-bit heaps
+/// (such as the 182 MB CBV ring heap) from permanently falling back to a
+/// carded copy on startup.
+fn port_place_retry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_PLACE_RETRY").is_some_and(|v| v != "0"))
+}
+
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() {
@@ -6297,23 +6307,39 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not. Verify the remap
         // epoch stayed unchanged across opening so a concurrent remap cannot
-        // leave a buffer pointing at stale physical pages.
-        let remap_before = crate::watch::remap_epoch();
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
+        // leave a buffer pointing at stale physical pages. With
+        // `VICTORY_PORT_PLACE_RETRY=1`, retry up to 4 times if an unrelated
+        // thread bumped `remap_epoch` while the region was being opened.
+        let max_attempts = if port_place_retry() { 4usize } else { 1usize };
+        for attempt in 1..=max_attempts {
+            let remap_before = crate::watch::remap_epoch();
+            let placed = crate::port::place_for(key.0, len, false)
+                .or_else(|| (!big).then(|| crate::inplace::place_for(key.0, len, false)).flatten());
+            let Some(placed) = placed else {
+                break;
+            };
             let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
             if crate::watch::remap_epoch() == remap_before {
+                if attempt > 1 {
+                    tracing::info!(
+                        start = format_args!("{:#x}", key.0),
+                        len,
+                        attempt,
+                        "in-place title buffer succeeded on retry after concurrent remap_epoch (VICTORY_PORT_PLACE_RETRY=1)"
+                    );
+                }
                 entry.shadow = Some(shadow);
                 return entry.shadow.clone();
             }
             crate::host::retire(shadow);
-        }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
-            if crate::watch::remap_epoch() == remap_before {
-                entry.shadow = Some(shadow);
-                return entry.shadow.clone();
+            if attempt < max_attempts {
+                tracing::info!(
+                    start = format_args!("{:#x}", key.0),
+                    len,
+                    attempt,
+                    "retrying in-place title buffer after concurrent remap_epoch (VICTORY_PORT_PLACE_RETRY=1)"
+                );
             }
-            crate::host::retire(shadow);
         }
         // Try placing big title buffers directly into local VRAM first when
         // `VICTORY_SEND_OWN` allows plain host-heap CPU backing: avoids
@@ -6711,8 +6737,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // `remap_epoch` before opening (the `LOOSE` lock is not held here) so a
     // concurrent `title_memory_unmapping` / `in_place_let_go` cannot race and
     // leave a dead placed view in `LOOSE`.
-    let remap_before = crate::watch::remap_epoch();
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    let max_attempts = if port_place_retry() { 4usize } else { 1usize };
+    for attempt in 1..=max_attempts {
+        let remap_before = crate::watch::remap_epoch();
+        let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) else {
+            break;
+        };
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if let Some(theirs) = map.get(&(start, len)) {
@@ -6723,12 +6753,28 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             return Some(out);
         }
         if crate::watch::remap_epoch() == remap_before {
+            if attempt > 1 {
+                tracing::info!(
+                    start = format_args!("{start:#x}"),
+                    len,
+                    attempt,
+                    "in-place window succeeded on retry after concurrent remap_epoch (VICTORY_PORT_PLACE_RETRY=1)"
+                );
+            }
             note(&shadow);
             map.insert((start, len), shadow.clone());
             return Some(shadow);
         }
         drop(map);
         crate::host::retire(shadow);
+        if attempt < max_attempts {
+            tracing::info!(
+                start = format_args!("{start:#x}"),
+                len,
+                attempt,
+                "retrying in-place window after concurrent remap_epoch (VICTORY_PORT_PLACE_RETRY=1)"
+            );
+        }
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {

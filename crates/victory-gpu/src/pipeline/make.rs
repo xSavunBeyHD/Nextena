@@ -420,8 +420,21 @@ fn wait_budget() -> Duration {
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(500);
-        tracing::info!(millis, "host pipeline wait budget per frame");
+        tracing::info!(millis, warmup_frames = warmup_frames(), "host pipeline wait budget per frame");
         Duration::from_millis(millis)
+    })
+}
+
+/// Number of initial title frames that keep a 500 ms graphics pipeline wait
+/// floor before `VICTORY_PIPELINE_WAIT_MS` takes effect
+/// (`VICTORY_PIPELINE_WARMUP_FRAMES`, default 300; 0 disables warmup).
+fn warmup_frames() -> u64 {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_WARMUP_FRAMES")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(300)
     })
 }
 
@@ -455,6 +468,15 @@ fn screens_first() -> bool {
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// PSO budget skips: graphics pipelines dropped because the per-frame
+/// wait budget was exhausted. Logged periodically on the frame line.
+static PSO_BUDGET_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns and resets the PSO budget skip counter for periodic logging.
+pub(crate) fn take_pso_budget_skips() -> u64 {
+    PSO_BUDGET_SKIPS.swap(0, Ordering::Relaxed)
+}
 
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
@@ -571,7 +593,13 @@ fn wait(p: &Pending, frame: u64) {
     } else if screen {
         (1usize, screen_budget(), shared_budget())
     } else {
-        (0usize, wait_budget(), shared_budget())
+        let base = wait_budget();
+        let b = if !base.is_zero() && frame < warmup_frames() {
+            base.max(Duration::from_millis(500))
+        } else {
+            base
+        };
+        (0usize, b, shared_budget())
     };
     if budget.is_zero() {
         return;
@@ -591,7 +619,9 @@ fn wait(p: &Pending, frame: u64) {
         }
         left
     };
-    if left.is_zero() {
+    // Graphics pipeline (bucket 0) dropped because per-frame wait budget exhausted.
+    if bucket == 0 && left.is_zero() {
+        PSO_BUDGET_SKIPS.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");

@@ -1021,6 +1021,12 @@ pub(crate) fn library_removal_note() -> String {
     library::removal_note()
 }
 
+/// Returns and resets the PSO budget skip counter for periodic logging.
+#[cfg(windows)]
+pub(crate) fn take_pso_budget_skips() -> u64 {
+    make::take_pso_budget_skips()
+}
+
 /// Keeps compiled host pipelines, and the list of title pipelines to start
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]

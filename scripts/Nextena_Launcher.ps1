@@ -237,10 +237,37 @@ function New-Button($text, $x, $y, $w, $h, $bg, $fg, $font) {
 }
 
 # Header
-$form.Controls.Add((New-Label "NEXTENA LAUNCHER" 20 14 260 30 $fontTitle $cAccent))
-$form.Controls.Add((New-Label "v0.7.2  |  L0 Parked Textures  |  DirectStorage  |  Async TexVault" 280 23 450 20 $fontSub $cMuted))
-$hwText = "$($hw.CpuName) ($($hw.Threads)T)  •  $($hw.RamGB) GB RAM  •  $($hw.GpuName) (~$($hw.VramGB) GB)  •  $($hw.Drive) ($($hw.Media))"
-$form.Controls.Add((New-Label $hwText 22 48 700 20 $fontSub $cMuted))
+    $form.Controls.Add((New-Label "NEXTENA LAUNCHER" 20 14 260 30 $fontTitle $cAccent))
+    $form.Controls.Add((New-Label "v0.7.2  |  L0 Parked Textures  |  DirectStorage  |  Async TexVault" 280 23 450 20 $fontSub $cMuted))
+    $hwText = "$($hw.CpuName) ($($hw.Threads)T)  •  $($hw.RamGB) GB RAM  •  $($hw.GpuName) (~$($hw.VramGB) GB)  •  $($hw.Drive) ($($hw.Media))"
+    $form.Controls.Add((New-Label $hwText 22 48 700 20 $fontSub $cMuted))
+    
+    # GPU Profile badge
+    $gpuName = $hw.GpuName
+    $isNvidia = $gpuName -match '(RTX|GTX)'
+    $isAmd = $gpuName -match '(RX\s*\d|Vega|R9|R7)'
+    $isRtx2000Plus = $gpuName -match 'RTX\s*[234]\d{3}'
+    $isGtx1016 = $gpuName -match 'GTX\s*1[06]'
+    $hasMeshShaders = $false
+    if ($isNvidia) {
+        if ($isRtx2000Plus) { $hasMeshShaders = $true }
+        if ($isGtx1016) { $hasMeshShaders = $false }
+    }
+    if ($isAmd) {
+        $hasMeshShaders = $gpuName -match 'RX\s*[67]\d{3}'
+    }
+    $profileBadge = ""
+    if ($isNvidia) {
+        if ($isRtx2000Plus) { $profileBadge = "[NVIDIA Beta — FSR 3 Active]" }
+        elseif ($isGtx1016) { $profileBadge = "[NVIDIA Unsupported — GTX 10/16]" }
+        else { $profileBadge = "[NVIDIA Unknown]" }
+    } elseif ($isAmd) {
+        if ($hasMeshShaders) { $profileBadge = "[AMD RDNA 2+ — Fully Supported]" }
+        else { $profileBadge = "[AMD Pre-RDNA 2 — Limited]" }
+    } else {
+        $profileBadge = "[Unknown GPU]"
+    }
+    $form.Controls.Add((New-Label "GPU Profil: $profileBadge" 22 70 600 20 $fontSec $cAccent))
 
 # Card 1: Oyun & Goruntu
 $card1 = New-Object System.Windows.Forms.Panel
@@ -423,8 +450,33 @@ $btnPlay.Add_Click({
             [System.Windows.Forms.MessageBox]::Show("fidelityfx\amd_fidelityfx_upscaler_dx12.dll eksik!`nReleases sayfasindaki FidelityFX zip dosyalarini da ayni klasore cikarin (veya Upscaler = Off secin).", "Nextena", "OK", "Error") | Out-Null; return
         }
     }
-    if ($hw.GpuName -match 'RX\s*5\d{3}|RX\s*[45]\d{2}|Vega|R9|R7|GTX\s*10|GTX\s*9') {
-        $gpuAns = [System.Windows.Forms.MessageBox]::Show("Tespit edilen GPU ($($hw.GpuName)) donanimsal Mesh Shader desteklemiyor olabilir (minimum AMD RX 6000 / RDNA 2 gerekir).`n`nYine de baslatmayi denemek istiyor musunuz?", "Nextena - GPU Uyarisi", "YesNo", "Warning")
+    # GPU vendor & capability check
+    $gpuName = $hw.GpuName
+    $isNvidia = $gpuName -match '(RTX|GTX)'
+    $isAmd = $gpuName -match '(RX\s*\d|Vega|R9|R7)'
+    $isRtx2000Plus = $gpuName -match 'RTX\s*[234]\d{3}'
+    $isGtx1016 = $gpuName -match 'GTX\s*1[06]'
+    $hasMeshShaders = $false
+    if ($isNvidia) {
+        # RTX 2000+ (Turing/Ampere/Ada/Blackwell) support Mesh Shaders
+        if ($isRtx2000Plus) { $hasMeshShaders = $true }
+        # GTX 10/16 do not support Mesh Shaders
+        if ($isGtx1016) { $hasMeshShaders = $false }
+    }
+    if ($isAmd) {
+        # AMD RDNA 2+ (RX 6000+) support Mesh Shaders
+        $hasMeshShaders = $gpuName -match 'RX\s*[67]\d{3}'
+    }
+    if ($isNvidia) {
+        if ($isRtx2000Plus) {
+            Write-Host "NVIDIA RTX 2000+ detected: [NVIDIA Beta — FSR 3 Active]"
+        } elseif ($isGtx1016) {
+            $gpuAns = [System.Windows.Forms.MessageBox]::Show("Tespit edilen GPU ($gpuName) donanimsal Mesh Shader desteklemiyor (GTX 10/16 serisi).`n`nNextena NVIDIA beta yolu Mesh Shaders gerektirir. Yine de baslatmayi denemek istiyor musunuz?", "Nextena - GPU Uyarisi", "YesNo", "Warning")
+            if ($gpuAns -ne "Yes") { return }
+        }
+    }
+    if (-not $hasMeshShaders -and -not $isRtx2000Plus) {
+        $gpuAns = [System.Windows.Forms.MessageBox]::Show("Tespit edilen GPU ($gpuName) donanimsal Mesh Shader desteklemiyor olabilir (minimum AMD RX 6000 / RDNA 2 veya NVIDIA RTX 2000+ gerekir).`n`nYine de baslatmayi denemek istiyor musunuz?", "Nextena - GPU Uyarisi", "YesNo", "Warning")
         if ($gpuAns -ne "Yes") { return }
     }
     if (-not (Test-Path -LiteralPath $gameBin)) {

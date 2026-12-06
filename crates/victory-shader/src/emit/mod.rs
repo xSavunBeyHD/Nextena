@@ -187,11 +187,12 @@ pub fn group_sync() -> u8 {
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
-/// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
-/// translation: the shader cache keys on it.
+/// two fences (`VICTORY_BVH_FENCES=1`: they do; default off since it adds
+/// significant GPU overhead on AMD RDNA). Part of the translation: the shader
+/// cache keys on it.
 pub fn builder_fences() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_some_and(|v| v != "0"))
 }
 
 /// Whether the structure builder's accesses through its root views stay near

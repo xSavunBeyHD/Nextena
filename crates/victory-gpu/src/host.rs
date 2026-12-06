@@ -1566,30 +1566,6 @@ fn create() -> windows::core::Result<Host> {
             );
             tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND=0)");
         }
-        // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
-        // cross-lane code stays in 32-lane halves translated for waves of 32
-        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        if device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
-            .is_ok()
-        {
-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
-            victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
-            // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
-            let amd = crate::indirect::amd(&device);
-            victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
-        }
-        let messages = debug
-            .then(|| device.cast::<ID3D12InfoQueue>().ok())
-            .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
-        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let event = CreateEventW(None, false, false, None)?;
-        let rtvs = CpuViews::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV)?;
-        let dsvs = CpuViews::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV)?;
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
@@ -1603,13 +1579,35 @@ fn create() -> windows::core::Result<Host> {
                 vram_mb = desc.DedicatedVideoMemory >> 20,
                 "host D3D12 adapter"
             );
-            if desc.VendorId != 0x1002 {
-                tracing::warn!(
-                    adapter = adapter_name,
-                    vendor = format_args!("{:#06x}", desc.VendorId),
-                    "non-AMD GPU detected: VIctory AMD is built for AMD RDNA GPUs; \
-                     NVIDIA/Intel adapters may experience black screens or pre-scene crashes"
-                );
+            // Cache vendor for process-wide queries BEFORE wave/RDNA detection below.
+            crate::indirect::set_vendor(desc.VendorId);
+            match desc.VendorId {
+                0x1002 => {
+                    tracing::info!("AMD GPU detected: RDNA optimizations enabled");
+                }
+                0x10DE => {
+                    tracing::info!("NVIDIA GPU detected: enabling NVIDIA path (Wave32 translation, FSR 3 compatible)");
+                    // Enable F16 nearest-neighbor sampling for NVIDIA by default (can disable with VICTORY_F16_NEAREST=0)
+                    if std::env::var_os("VICTORY_F16_NEAREST").is_none() {
+                        std::env::set_var("VICTORY_F16_NEAREST", "1");
+                    }
+                }
+                0x8086 => {
+                    tracing::warn!(
+                        adapter = adapter_name,
+                        vendor = format_args!("{:#06x}", desc.VendorId),
+                        "Intel GPU detected: VIctory AMD is built for AMD RDNA GPUs; \
+                         Intel adapters may experience black screens or pre-scene crashes"
+                    );
+                }
+                _ => {
+                    tracing::warn!(
+                        adapter = adapter_name,
+                        vendor = format_args!("{:#06x}", desc.VendorId),
+                        "non-AMD GPU detected: VIctory AMD is built for AMD RDNA GPUs; \
+                         unknown adapters may experience black screens or pre-scene crashes"
+                    );
+                }
             }
             if let Some(commit_bytes) = available_commit_bytes() {
                 let commit_gib = commit_bytes >> 30;
@@ -1622,6 +1620,41 @@ fn create() -> windows::core::Result<Host> {
                 }
             }
         }
+        // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
+        // cross-lane code stays in 32-lane halves translated for waves of 32
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
+            .is_ok()
+        {
+            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
+            victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
+            let amd = crate::indirect::is_amd();
+            let is_rdna = amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
+            victory_shader::emit::set_host_rdna(is_rdna);
+            // Explicitly disable RDNA paths for NVIDIA even if wave caps look similar
+            if crate::indirect::is_nvidia() {
+                victory_shader::emit::set_host_rdna(false);
+            }
+        }
+        // VICTORY_WAVE32=1: force Wave32 translation path (for testing on Wave64 hardware)
+        if std::env::var_os("VICTORY_WAVE32").is_some_and(|v| v == "1") {
+            tracing::info!("VICTORY_WAVE32=1: forcing Wave32 translation path");
+            victory_shader::emit::set_host_max_wave(32);
+            victory_shader::emit::set_host_rdna(false);
+        }
+        let messages = debug
+            .then(|| device.cast::<ID3D12InfoQueue>().ok())
+            .flatten();
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let event = CreateEventW(None, false, false, None)?;
+        let rtvs = CpuViews::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV)?;
+        let dsvs = CpuViews::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV)?;
         tracing::info!("host D3D12 device ready");
         // Said once here rather than only as one refusal per pipeline
         // (#168): without these flags nothing the title draws is made.
@@ -11457,6 +11490,7 @@ impl Meter {
             let wc_sample = crate::wc::take(frames);
             crate::census::arm();
             let dropped = crate::draw::take_dropped() as f64 / frames;
+            let pso_budget_skips = crate::pipeline::take_pso_budget_skips() as f64 / frames;
             let indirect = crate::list::take_indirect() as f64 / frames;
             let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
             let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -11465,6 +11499,12 @@ impl Meter {
             tracing::info!(
                 "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
             );
+            if pso_budget_skips > 0.0 {
+                tracing::info!(
+                    "PSO wait budget skips: {pso_budget_skips:.1} graphics pipelines/frame dropped (VICTORY_PIPELINE_WAIT_MS={}ms)",
+                    std::env::var("VICTORY_PIPELINE_WAIT_MS").unwrap_or_else(|_| "500".into())
+                );
+            }
             crate::shadow::exact_line(frames);
             crate::descriptor::sync_line(frames);
             late_line(frames);

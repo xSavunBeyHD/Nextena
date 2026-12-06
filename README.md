@@ -1,4 +1,4 @@
-# Nextena v1.0.0
+# Nextena v1.0.1
 
 **Xbox Series (Scarlett) D3D12 uyumluluk katmanı — AMD RDNA 2+ / 8 GB VRAM / 16 GB RAM / HDD+SSD sistemler için optimize edilmiş.**
 
@@ -38,11 +38,21 @@ Nextena, birleşik bellekli konsol oyunlarını Windows D3D12'ye çeviren bir uy
 
 ## 3 Adımda Kurulum (Yeni Başlayanlar İçin)
 
-1. **İndir ve Çıkar:** [Releases](../../releases) sayfasından `Nextena-v1.0.0-core-windows-x64.zip`, `Nextena-v1.0.0-fidelityfx-fsr3.zip`, `Nextena-v1.0.0-fidelityfx-fsr4.zip` dosyalarını indirin. **Üçü de aynı klasöre** çıkarın.
+1. **İndir ve Çıkar:** [Releases](../../releases) sayfasından `Nextena-v1.0.1-core-windows-x64.zip`, `Nextena-v1.0.0-fidelityfx-fsr3.zip`, `Nextena-v1.0.0-fidelityfx-fsr4.zip` dosyalarını indirin. **Üçü de aynı klasöre** çıkarın.
 2. **Aç:** `Nextena_Baslat.bat` (veya `Nextena_Launcher.ps1`) dosyasına çift tıklayın. Karanlık temalı pencere açılacak.
 3. **Oyna:** "Oyun Klasörü" yanındaki **Seç...** butonuna basın, `game_scarlett_master.exe` ve `MicrosoftGame.config` dosyasının olduğu klasörü seçin. İsterseniz **Shader Isıt** butonuna bir kere basın (ilk açılışta 1–2 dk sürer), sonra **OYUNU BAŞLAT** deyin.
 
 > Tüm ayarlar `victory.ini` dosyasına kaydedilir. Her çalıştırmada `logs\run-<zaman>.log`, `logs\frames-<zaman>.csv`, `logs\settings-<zaman>.txt` oluşturulur.
+
+---
+
+## What's New in v1.0.1 (Stability & Frame-Time Update)
+
+- **Startup `in_place` CBV Heap Race Fix (`VICTORY_PORT_PLACE_RETRY=1`):** Retries in-place title buffer and window placement (up to 4 attempts) when an unrelated concurrent `remap_epoch` bump races with `place_for`. Prevents the 182 MB primary 32-bit graphics heap (`0xb10000`) from permanently falling back to a carded copy on startup (recovers on attempt 2 in ~0.18 ms), keeping Port 5 at ~20,000 `in_place` CBVs/frame and dropping `Copyback` from ~35 ms to **6.1 ms**.
+- **Per-Frame Graphics PSO Wait Budget (`VICTORY_PIPELINE_WAIT_MS=8`, `VICTORY_PIPELINE_WARMUP_FRAMES=300`):** Preserves a `500 ms` warmup floor for the first 300 frames, then caps per-frame graphics PSO waits at `8 ms` while keeping Compute and Screen passes intact—eliminating most >1 s gameplay hitches after minute 2.
+- **AMD RDNA Vendor Ordering Fix:** Moved `set_vendor` ahead of `OPTIONS1` / RDNA capability detection in `host.rs` so `is_rdna=true` is reliably active on AMD RX 6000+ GPUs.
+- **BVH Fence Default (`VICTORY_BVH_FENCES=0`) & Balanced Night Lighting:** Restored `VICTORY_BVH_FENCES=0` as default to avoid unnecessary GPU overhead on AMD RDNA, and tuned default `victory.ini` ambient parameters (`VICTORY_AMBIENT=0.55`, `VICTORY_AMBIENT_AIR=0.75`, `VICTORY_AMBIENT_FLOOR=0.14`, `VICTORY_AMBIENT_SETTLE=400,0`) to prevent blown-out night streetlight/bridge glare.
+- **Verified (RX 6600 8 GB, 17.2 min continuous drive):** `0` crashes, `0` emergency reclaims, `p50 = 63.0 ms` at avg `5,081` draws (`63.4–63.8 ms` at `6.5k–7.5k` draws), `Preparing = 32.4 ms`, `Copyback = 6.1 ms`.
 
 ---
 
