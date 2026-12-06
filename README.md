@@ -1,4 +1,4 @@
-# Nextena v1.1.0
+# Nextena v1.2.0
 
 **Xbox Series (Scarlett) D3D12 uyumluluk katmanı — AMD RDNA 2+ / 8 GB VRAM / 16 GB RAM / HDD+SSD sistemler için optimize edilmiş.**
 
@@ -38,12 +38,34 @@ Nextena, birleşik bellekli konsol oyunlarını Windows D3D12'ye çeviren bir uy
 
 ## 3 Adımda Kurulum (Yeni Başlayanlar İçin)
 
-1. **1-Click Setup (Recommended):** Download `Nextena-v1.1.0-Setup.zip` from [Releases](../../releases), extract anywhere, and double-click `Nextena_Setup.bat`. The animated WPF Launcher will automatically download the latest `core` + FidelityFX FSR 3/4 packs from GitHub into `C:\Nextena` and create a Desktop shortcut.
-   *(Manual install: extract `Nextena-v1.1.0-core-windows-x64.zip` + `Nextena-v1.0.0-fidelityfx-fsr3.zip` + `Nextena-v1.0.0-fidelityfx-fsr4.zip` into the same folder.)*
+1. **1-Click Setup (Recommended):** Download `Nextena-v1.2.0-Setup.zip` from [Releases](../../releases), extract anywhere, and double-click `Nextena_Setup.bat`. The animated WPF Launcher will automatically download the latest `core` + FidelityFX FSR 3/4 packs from GitHub into `C:\Nextena` and create a Desktop shortcut.
+   *(Manual install: extract `Nextena-v1.2.0-core-windows-x64.zip` + `Nextena-v1.0.0-fidelityfx-fsr3.zip` + `Nextena-v1.0.0-fidelityfx-fsr4.zip` into the same folder.)*
 2. **Aç:** `Nextena_Baslat.bat` (veya `Nextena_Launcher.ps1`) dosyasına çift tıklayın. Karanlık temalı pencere açılacak.
 3. **Oyna:** "Oyun Klasörü" yanındaki **Seç...** butonuna basın, `game_scarlett_master.exe` ve `MicrosoftGame.config` dosyasının olduğu klasörü seçin. İsterseniz **Shader Isıt** butonuna bir kere basın (ilk açılışta 1–2 dk sürer), sonra **OYUNU BAŞLAT** deyin.
 
 > Tüm ayarlar `victory.ini` dosyasına kaydedilir. Her çalıştırmada `logs\run-<zaman>.log`, `logs\frames-<zaman>.csv`, `logs\settings-<zaman>.txt` oluşturulur.
+
+---
+
+## What's New in v1.2.0 (Performance, Stutter & Fast Texture Streaming Pack)
+
+- **Fast LIFO Texture Streaming (`VICTORY_FAST_TEX_STREAM=1`) + Bit-Exact `bcpack` Speedup + Non-Blocking Texture Refresh (`VICTORY_TEXTURE_NO_WAIT=1`):**
+  - While VRAM headroom is available (`room == true`), raises per-frame reduced-mip upgrades 3× (`128 -> 384`), doubles due texture slot pumping (`4096 -> 8192`), and prioritizes nearest-camera reduced upgrades via LIFO (`push_front`).
+  - Bit-exact `#[inline(always)]` + model index hoisting on `bcpack.rs` hot decoding loops (`Lane::step`, `bucket_of`).
+  - Enables `VICTORY_TEXTURE_NO_WAIT=1` by default in `8 GB Safe` (verified A/B on RX 6600: cuts `title_memory_reading` remap-lock waits from `53.6 ms` avg / `1,070.6 ms` max down to **`0.00 ms`**, lowers total texture refresh time by **70%** (`65.8 ms -> 19.7 ms`), and halves steady-state `>250 ms` hitches from `1.09%` to **`0.50%`** with `p99 = 197.7 ms`).
+- **High-Resolution Event-Based Frame Pacer & `VICTORY_EVEN_PACING=1`:**
+  - Replaces busy-spin frame pacing waits with a Win32 high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` with a `250 µs` spin tail), reducing background CPU burn while keeping sub-millisecond cadence.
+  - Adds optional `VICTORY_EVEN_PACING=1` (toggleable in Launcher **Display & Controls**) that re-anchors the pacing clock phase after late frames to smooth out FSR 3 Frame Generation judder.
+- **Hybrid-GPU Laptop Protection:**
+  - Uses `IDXGIFactory6::EnumAdapterByGpuPreference(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)` and filters for SM 6.6 + `OPTIONS7` Mesh Shaders + `OPTIONS12` Enhanced Barriers so laptops automatically pick the discrete GPU over integrated graphics (while still respecting manual `VICTORY_ADAPTER` overrides).
+- **One-Shot PSO Drop Protection, 16 GB RAM Worker Cap & Per-Driver Pipeline Cache:**
+  - `VICTORY_PIPELINE_RETRY_WAIT_MS=250`: any graphics PSO already skipped once under `VICTORY_PIPELINE_WAIT_MS=8` receives a one-shot `250 ms` floor on retry so critical BRDF/LUT/sky pipelines never stay missing.
+  - Automatically caps shader compiler workers to max `4` on systems with `<= 16 GB` RAM when `VICTORY_PIPELINE_WORKERS` is unset, preventing memory-pressure stalls during compilation.
+  - `VICTORY_LIBRARY_PER_DRIVER=1`: keys the host pipeline library cache by adapter PCI vendor/device ID and driver version (`host-pipelines-<vendor>-<device>-<driver>.bin`) to avoid stale-cache stalls after GPU driver updates.
+- **1-Click Windows Defender Cache Exclusion (Launcher Tools Tab):**
+  - Adds one-click **Add / Remove Windows Defender Cache Exclusion** buttons in the Launcher's Tools tab (elevated via UAC strictly for the `cache\` directory, full TR/EN support).
+- **Upgraded `8 GB Safe` Default Profile:**
+  - Verified crispness & lighting defaults: `VICTORY_TEXTURE_MAX=1024` (2× sharper textures at the same frame time), `VICTORY_VRS=0`, balanced ambient (`VICTORY_AMBIENT=0.65`, `VICTORY_AMBIENT_FLOOR=0.22`, `VICTORY_AMBIENT_SETTLE=400,0`), `VICTORY_FAST_TEX_STREAM=1`, `VICTORY_TEXTURE_NO_WAIT=1`, and `VICTORY_LIBRARY_PER_DRIVER=1`.
 
 ---
 

@@ -312,6 +312,7 @@ struct Lane {
 impl Lane {
     /// One step: take the latched byte (header, length or payload) and
     /// decode at most one symbol.
+    #[inline(always)]
     fn step(&mut self, t: &Tables) -> Result<(), Error> {
         if self.phase != 3 {
             let Some(b) = self.latch.take() else {
@@ -352,8 +353,9 @@ impl Lane {
         }
         self.need = self.left != 0 && self.latch.is_none();
         if x > LOW {
-            let freq = &t.freq[usize::from(self.model)];
-            let start = &t.start[usize::from(self.model)];
+            let m = usize::from(self.model);
+            let freq = &t.freq[m];
+            let start = &t.start[m];
             let slot = x & 0xffff;
             // The bucket: starts are ascending, and 65536 past the model's last.
             let b = bucket_of(t, self.model, slot);
@@ -365,8 +367,9 @@ impl Lane {
                 (0, freq[0] - 1, slot.wrapping_sub(1))
             } else {
                 let offset = slot - start[b];
-                let q = ((u64::from(offset) * t.recip[usize::from(self.model)][b]) >> 32) as u32;
-                ((1u32 << (b - 1)) + q, freq[b], offset - q * freq[b])
+                let f = freq[b];
+                let q = ((u64::from(offset) * t.recip[m][b]) >> 32) as u32;
+                ((1u32 << (b - 1)) + q, f, offset - q * f)
             };
             self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
             self.out = Some(sym as u8);
@@ -389,11 +392,12 @@ impl Lane {
 /// The bucket holding `slot` (below 65536): the last whose start is at or
 /// below it. The window table gives the bucket of the window's first slot;
 /// later buckets that start inside the window are stepped over.
-#[inline]
+#[inline(always)]
 fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
-    let start = &t.start[usize::from(model)];
-    let mut b = usize::from(t.bucket[usize::from(model)][(slot >> 8) as usize]);
-    while start[b + 1] <= slot {
+    let m = usize::from(model);
+    let start = &t.start[m];
+    let mut b = usize::from(t.bucket[m][((slot >> 8) & 0xff) as usize]);
+    while b + 1 < start.len() && start[b + 1] <= slot {
         b += 1;
     }
     b
