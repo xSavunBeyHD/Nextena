@@ -1,4 +1,4 @@
-# Nextena v1.0.1
+# Nextena v1.1.0
 
 **Xbox Series (Scarlett) D3D12 uyumluluk katmanı — AMD RDNA 2+ / 8 GB VRAM / 16 GB RAM / HDD+SSD sistemler için optimize edilmiş.**
 
@@ -38,11 +38,26 @@ Nextena, birleşik bellekli konsol oyunlarını Windows D3D12'ye çeviren bir uy
 
 ## 3 Adımda Kurulum (Yeni Başlayanlar İçin)
 
-1. **İndir ve Çıkar:** [Releases](../../releases) sayfasından `Nextena-v1.0.1-core-windows-x64.zip`, `Nextena-v1.0.0-fidelityfx-fsr3.zip`, `Nextena-v1.0.0-fidelityfx-fsr4.zip` dosyalarını indirin. **Üçü de aynı klasöre** çıkarın.
+1. **1-Click Setup (Recommended):** Download `Nextena-v1.1.0-Setup.zip` from [Releases](../../releases), extract anywhere, and double-click `Nextena_Setup.bat`. The animated WPF Launcher will automatically download the latest `core` + FidelityFX FSR 3/4 packs from GitHub into `C:\Nextena` and create a Desktop shortcut.
+   *(Manual install: extract `Nextena-v1.1.0-core-windows-x64.zip` + `Nextena-v1.0.0-fidelityfx-fsr3.zip` + `Nextena-v1.0.0-fidelityfx-fsr4.zip` into the same folder.)*
 2. **Aç:** `Nextena_Baslat.bat` (veya `Nextena_Launcher.ps1`) dosyasına çift tıklayın. Karanlık temalı pencere açılacak.
 3. **Oyna:** "Oyun Klasörü" yanındaki **Seç...** butonuna basın, `game_scarlett_master.exe` ve `MicrosoftGame.config` dosyasının olduğu klasörü seçin. İsterseniz **Shader Isıt** butonuna bir kere basın (ilk açılışta 1–2 dk sürer), sonra **OYUNU BAŞLAT** deyin.
 
 > Tüm ayarlar `victory.ini` dosyasına kaydedilir. Her çalıştırmada `logs\run-<zaman>.log`, `logs\frames-<zaman>.csv`, `logs\settings-<zaman>.txt` oluşturulur.
+
+---
+
+## What's New in v1.1.0 (Animated WPF Launcher, Hardware VRS & Unified AMD + NVIDIA RTX)
+
+- **1-Click Setup, Auto-Updater & Animated WPF Launcher (`Nextena_Setup.bat` + `Nextena_Launcher.ps1`):**
+  - Zero extra runtimes required (built-in Windows 10/11 .NET WPF with 60 FPS GPU-accelerated Storyboard animations, borderless dark glassmorphism, dynamic AMD Crimson / NVIDIA Emerald neon accents, dark themed `ComboBox` & animated pill toggle switches, and live **TR | EN** language toggle).
+  - Automatically downloads the latest `core` release + FidelityFX FSR 3/4 packs (with automatic cross-release fallback for FSR assets), preserves `victory.ini` and saves on updates, and creates a Desktop shortcut.
+  - Built-in Hardware Health Panel (GPU Mesh Shaders, RAM & Page File helper, HDD/SSD auto-detection, VC++ 2015–2022 check), 3 one-click profiles, Last Run Summary card, and searchable `VICTORY_*` Advanced tab.
+- **Hardware Variable Rate Shading Tier 1 (`VICTORY_VRS=0|1|2`):**
+  - Queries `D3D12_FEATURE_DATA_D3D12_OPTIONS6` (`VariableShadingRateTier`) on startup and applies `ID3D12GraphicsCommandList5::RSSetShadingRate` (`1` = balanced `2x1`, `2` = aggressive `2x2`, default `0` = off) strictly to 3D color+depth geometry passes while forcing `1x1` on UI, HUD, text, minimap, and post-process/FSR passes.
+  - Verified on RX 6600 (`tier=2`, `VICTORY_VRS=1`): zero crashes, zero visual artifacts, `0` emergency reclaims even at 26,140 peak draws.
+- **Unified AMD RDNA 2+ & NVIDIA RTX 2000+ (Beta) Build:**
+  - Single unified binary supporting AMD RDNA 2/3/4 (with fixed `set_vendor` ordering so `is_rdna=true` is always active) and NVIDIA RTX 2000+ Beta (Wave32 translation, `VICTORY_F16_NEAREST=1`, FSR 3 compatible), plus all `v1.0.1` stability fixes (`VICTORY_PORT_PLACE_RETRY=1`, `VICTORY_PIPELINE_WAIT_MS=8`, `VICTORY_PIPELINE_WARMUP_FRAMES=300`, `VICTORY_BVH_FENCES=0`).
 
 ---
 

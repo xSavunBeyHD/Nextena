@@ -1644,6 +1644,16 @@ fn create() -> windows::core::Result<Host> {
             victory_shader::emit::set_host_max_wave(32);
             victory_shader::emit::set_host_rdna(false);
         }
+        // Query Variable Rate Shading (VRS) hardware tier for optional `VICTORY_VRS=1|2`.
+        let mut o6 = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o6).cast(), size_of_val(&o6) as u32)
+            .is_ok()
+        {
+            let tier = o6.VariableShadingRateTier.0 as u8;
+            let _ = VRS_TIER.set(tier);
+            tracing::info!(tier, "host variable shading rate tier (VICTORY_VRS=1: 2x1, =2: 2x2)");
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -1908,6 +1918,14 @@ fn trim_batch_buffers() {
     drop(gone);
 }
 
+/// Cached D3D12 Variable Shading Rate hardware tier (`OPTIONS6`); 0 = unsupported.
+static VRS_TIER: OnceLock<u8> = OnceLock::new();
+
+/// Whether the host GPU supports at least Tier 1 Variable Rate Shading.
+pub(crate) fn vrs_supported() -> bool {
+    VRS_TIER.get().copied().unwrap_or(0) >= 1
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     /// The allocator its recording is in (plus whether this list currently
@@ -1916,6 +1934,10 @@ pub(crate) struct HostList {
     allocator: Mutex<Option<(std::sync::Arc<Slot>, bool)>>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
+    /// Cached `ID3D12GraphicsCommandList5` for Tier 1 VRS (`VICTORY_VRS`).
+    list5: OnceLock<Option<ID3D12GraphicsCommandList5>>,
+    /// Current VRS shading rate enum value on this open list (0 = 1x1 default).
+    vrs_rate: std::sync::atomic::AtomicU8,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -5548,6 +5570,8 @@ impl Host {
         Ok(HostList {
             allocator: Mutex::new(Some((allocator, true))),
             list: rec::Rec::new(list),
+            list5: OnceLock::new(),
+            vrs_rate: std::sync::atomic::AtomicU8::new(0),
             deferred: Mutex::default(),
             scratch: Mutex::default(),
             states: Mutex::default(),
@@ -8218,10 +8242,29 @@ impl HostList {
         self.resets.load(Ordering::Relaxed) >= max_resets
     }
 
+    /// Sets the per-draw Variable Rate Shading rate (`VICTORY_VRS=1|2`) when
+    /// supported by the host GPU and different from the current list state.
+    pub(crate) fn set_vrs_rate(&self, rate: D3D12_SHADING_RATE) {
+        if !vrs_supported() {
+            return;
+        }
+        let r = rate.0 as u8;
+        if self.vrs_rate.load(Ordering::Relaxed) == r {
+            return;
+        }
+        let l5 = self.list5.get_or_init(|| self.list.cast::<ID3D12GraphicsCommandList5>().ok());
+        if let Some(l5) = l5.as_ref() {
+            // SAFETY: open command list; `None` combiners is valid for Tier 1 per-draw VRS.
+            unsafe { l5.RSSetShadingRate(rate, None) };
+            self.vrs_rate.store(r, Ordering::Relaxed);
+        }
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
         self.resets.fetch_add(1, Ordering::Relaxed);
+        self.vrs_rate.store(0, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");

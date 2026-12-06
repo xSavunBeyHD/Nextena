@@ -488,6 +488,9 @@ pub(crate) struct State {
     depth_handle: u64,
     targets_set: bool,
     incompatible_depth_target: bool,
+    /// Whether the currently bound render targets have both a color attachment
+    /// and a depth/stencil attachment (eligible for 3D VRS under `VICTORY_VRS`).
+    vrs_rt_eligible: bool,
     /// The render target views and the depth view the host list has, once
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
@@ -1332,6 +1335,18 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 }
 
 /// The pass over the buffer views of `heap` that shaders pick by index
+/// Tier 1 Variable Rate Shading mode (`VICTORY_VRS`: 0 = off/default,
+/// 1 = balanced 2x1, 2 = aggressive 2x2). Applied only on 3D color+depth passes.
+fn vrs_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("VICTORY_VRS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .map_or(0, |m| m.min(2))
+    })
+}
+
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
 fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) -> Vec<crate::host::aside::Refresh> {
@@ -1931,6 +1946,10 @@ impl State {
             count += 1;
         }
         let dsv = dsv.and_then(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        self.vrs_rt_eligible = count >= 1 && dsv.is_some();
+        if !self.vrs_rt_eligible && vrs_mode() > 0 {
+            list.set_vrs_rate(D3D12_SHADING_RATE_1X1);
+        }
         // SAFETY: an open list; the views were just made and stay held across the call.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -2015,6 +2034,7 @@ impl State {
             self.set_topology(list, self.topology);
         }
         self.host_targets = None;
+        self.vrs_rt_eligible = false;
         self.targets_ready.set(None);
         if self.targets_set {
             let handles = std::mem::take(&mut self.target_handles);
@@ -2051,6 +2071,7 @@ impl State {
             self.set_topology(list, self.topology);
         }
         self.host_targets = None;
+        self.vrs_rt_eligible = false;
         self.targets_ready.set(None);
         if self.targets_set {
             let handles = std::mem::take(&mut self.target_handles);
@@ -2473,6 +2494,20 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
+        }
+        // Tier 1 Variable Rate Shading (`VICTORY_VRS=1`: 2x1, `=2`: 2x2):
+        // only on 3D color+depth passes; always reset to 1x1 for UI/HUD/post-process.
+        if !compute && vrs_mode() > 0 {
+            let rate = if self.vrs_rt_eligible && p.requires_depth_target && !p.rects {
+                if vrs_mode() >= 2 {
+                    D3D12_SHADING_RATE_2X2
+                } else {
+                    D3D12_SHADING_RATE_2X1
+                }
+            } else {
+                D3D12_SHADING_RATE_1X1
+            };
+            list.set_vrs_rate(rate);
         }
         for (idx, stage) in p.stages.iter().enumerate() {
             let made = if idx < stage_tables_inline.len() {
